@@ -1,5 +1,5 @@
 
-# Environment variables and secrets
+# Environment variables
 .env
 .env.*
 !.env.example
@@ -23,7 +23,9 @@ venv/
 # Logs
 *.log
 
-# OS and editor
+# OS
 .DS_Store
 Thumbs.db
+
+# IDE
 .vscode/
