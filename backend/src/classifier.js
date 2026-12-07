@@ -51,6 +51,6 @@ export function classify(nodeId,t,h){
   if(st.count>=need){st.stable=raw;st.pending=null;st.count=0}
  }
  st.prevT=t;state.set(nodeId,st);
- return {hotspot:LEVELS[st.stable],rawHotspot:LEVELS[raw],confidence,source};
+ return {hotspot:LEVELS[st.stable],riskLevel:LEVELS[st.stable],rawHotspot:LEVELS[raw],confidence,source};
 }
 export const _reset=()=>state.clear();

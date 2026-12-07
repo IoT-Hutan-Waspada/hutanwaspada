@@ -29,3 +29,6 @@ Thumbs.db
 
 # IDE
 .vscode/
+
+# Firmware secrets
+firmware/**/secrets.h
