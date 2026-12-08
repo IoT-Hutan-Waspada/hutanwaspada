@@ -1,8 +1,9 @@
 import mqtt from 'mqtt';
 import { classify, loadModel, hasModel } from './classifier.js';
+import { config } from './config.js';
 
-const allowed = new Set((process.env.NODE_IDS || 'NODE-01,NODE-02').split(',').map(s => s.trim()));
-const OFFLINE_MS = Number(process.env.NODE_OFFLINE_MS || 45000);
+const allowed = new Set(config.nodeIds);
+const OFFLINE_MS = config.nodeOfflineMs;
 const FIRE_STATES = ['NORMAL', 'INDIKASI', 'TERKONFIRMASI', 'PEMADAMAN', 'PEMULIHAN'];
 export const ARAHAN = {
   NORMAL: 'Kondisi normal. Lanjutkan pemantauan rutin.',
@@ -61,9 +62,10 @@ export function startMqtt({ onTelemetry, onAlert, onCmdAck, onGateway, onStatus 
     'forest/gateway/+/status'
   ];
 
-  client = mqtt.connect(process.env.MQTT_URL || 'mqtt://localhost:1883', {
-    username: process.env.MQTT_USERNAME || undefined,
-    password: process.env.MQTT_PASSWORD || undefined,
+  console.log('MQTT broker:', config.mqtt.url, '· user:', config.mqtt.username);
+  client = mqtt.connect(config.mqtt.url, {
+    username: config.mqtt.username,
+    password: config.mqtt.password,
     clientId: 'rw-backend-' + Math.random().toString(16).slice(2, 8),
     reconnectPeriod: 3000,
     connectTimeout: 30000

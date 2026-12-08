@@ -11,7 +11,7 @@ const GATEWAY_POS=[0,1.1,0];
 /* Bola = risiko (hotspot), cincin luar = status kebakaran (fireState) */
 function Sensor({node,position,onSelect}){
  const ref=useRef(),ring=useRef();
- const color=palette[node.hotspot]||palette.RENDAH,fireColor=firePalette[node.fireState]||firePalette.NORMAL;
+ const color=palette[node.hotspot]||'#6b7d73',fireColor=firePalette[node.fireState]||firePalette.NORMAL;
  const burning=['TERKONFIRMASI','PEMADAMAN'].includes(node.fireState),offline=!node.loraConnected;
  useFrame(({clock})=>{
   const t=clock.elapsedTime;
@@ -22,19 +22,8 @@ function Sensor({node,position,onSelect}){
   <mesh ref={ref} position={[0,.45,0]}><sphereGeometry args={[.23,20,20]}/><meshStandardMaterial color={offline?'#5f6b66':color} emissive={offline?'#000':color} emissiveIntensity={node.hotspot==='SANGAT TINGGI'?2:0.8}/></mesh>
   <mesh ref={ring} position={[0,.45,0]} rotation={[Math.PI/2,0,0]}><torusGeometry args={[.38,.035,10,40]}/><meshBasicMaterial color={fireColor} transparent/></mesh>
   <mesh position={[0,.1,0]}><cylinderGeometry args={[.06,.1,.5,8]}/><meshStandardMaterial color="#b8c9bb" metalness={.6}/></mesh>
-  <Html distanceFactor={12} position={[0,1,0]}><div className="whitespace-nowrap rounded-md border border-white/15 bg-[#07130f]/90 px-2 py-1 text-[10px] font-bold text-white shadow-lg">{node.nodeId}{node.virtual?' · virtual':''}<div style={{color}}>Risiko {node.hotspot}</div>{node.fireState!=='NORMAL'&&<div style={{color:fireColor}}>{node.fireState}</div>}{offline&&<div style={{color:'#ff8a8a'}}>OFFLINE</div>}</div></Html>
+  <Html distanceFactor={12} position={[0,1,0]}><div className="whitespace-nowrap rounded-md border border-white/15 bg-[#07130f]/90 px-2 py-1 text-[10px] font-bold text-white shadow-lg">{node.nodeId}<div style={{color}}>Risiko {node.hotspot||'—'}</div>{Number.isFinite(node.fwi)&&<div style={{color:'#fbbf24'}}>FWI {node.fwi.toFixed(2)} · {node.fwiCategory||'terhitung'}</div>}{node.fireState&&node.fireState!=='NORMAL'&&<div style={{color:fireColor}}>{node.fireState}</div>}{offline&&<div style={{color:'#ff8a8a'}}>OFFLINE</div>}</div></Html>
   {burning&&<><Sparkles count={45} scale={[2.2,2.2,2.2]} position={[0,1,0]} size={6} speed={1.6} color="#ff633d"/><pointLight position={[0,.8,0]} color="#ff5a2a" intensity={5} distance={4}/></>}
-  {node.sim&&<WindArrow sim={node.sim}/>}
- </group>}
-/* Panah angin: arah datang angin (meteorologi, 0° = utara = -z), panah menunjuk ke arah tiupan */
-function WindArrow({sim}){
- if(!sim.windSpeed)return null;
- const len=.3+Math.min(30,sim.windSpeed)/30*1.5;
- const rot=-((sim.windDir+90)*Math.PI/180);
- return <group position={[0,1.75,0]} rotation={[0,rot,0]}>
-  <mesh rotation={[0,0,-Math.PI/2]}><cylinderGeometry args={[.03,.03,len,8]}/><meshBasicMaterial color="#cfe8ff" transparent opacity={.85}/></mesh>
-  <mesh position={[len/2+.1,0,0]} rotation={[0,0,-Math.PI/2]}><coneGeometry args={[.09,.22,10]}/><meshBasicMaterial color="#cfe8ff"/></mesh>
-  <Html position={[-len/2,.2,0]} distanceFactor={14}><div className="whitespace-nowrap rounded bg-[#07130f]/80 px-1.5 py-0.5 text-[9px] text-sky-100">angin {sim.windSpeed} m/s · simulasi</div></Html>
  </group>}
 function Gateway(){return <group position={[0,0,0]}><mesh position={[0,.65,0]}><boxGeometry args={[.55,.9,.45]}/><meshStandardMaterial color="#a7b8a9" metalness={.65} roughness={.3}/></mesh><mesh position={[0,1.35,0]}><cylinderGeometry args={[.035,.035,.55,8]}/><meshStandardMaterial color="#b6d3bd"/></mesh><mesh position={[0,1.65,0]}><sphereGeometry args={[.1,12,12]}/><meshStandardMaterial color="#6de5a7" emissive="#32c77e" emissiveIntensity={1.5}/></mesh><Html position={[0,2,0]} distanceFactor={12}><div className="whitespace-nowrap rounded bg-[#07130f]/90 px-2 py-1 text-[10px] font-bold text-emerald-200">LORA GATEWAY</div></Html></group>}
 
@@ -128,7 +117,7 @@ function WaterSystem({nodes}){
  const active=nodes.some(n=>n.ledSprinkler);
  return <>
   <PumpStation active={active}/>
-  {Object.entries(SPRINKLERS).map(([id,s])=>{const on=!!nodes.find(n=>n.nodeId===id)?.ledSprinkler;const pts=pipePath(s);return <group key={id}><PipeLine points={pts}/><FlowDots points={pts} active={on}/><Sprinkler position={s} active={on}/></group>})}
+  {Object.entries(SPRINKLERS).filter(([id])=>nodes.some(n=>n.nodeId===id)).map(([id,s])=>{const on=!!nodes.find(n=>n.nodeId===id)?.ledSprinkler;const pts=pipePath(s);return <group key={id}><PipeLine points={pts}/><FlowDots points={pts} active={on}/><Sprinkler position={s} active={on}/></group>})}
   {active&&<pointLight position={[PUMP_POS[0],1.5,PUMP_POS[2]]} color={WATER} intensity={6} distance={6}/>}
  </>
 }
