@@ -13,6 +13,8 @@ const nodeIds = new Set((process.env.NODE_IDS || 'NODE-01,NODE-02').split(',').m
 const physical = new Set((process.env.PHYSICAL_NODES || 'NODE-02').split(',').map(s => s.trim()));
 const lastCmdAt = new Map();               // pembatas laju perintah
 const simParams = new Map();               // nodeId -> parameter simulasi
+const fwiConfigs = new Map();              // parameter cuaca non-DHT per node
+const defaultFwiConfig = { wind_speed: 12, rainfall: 0, ffmc_sebelumnya: 85, dmc_sebelumnya: 20, dc_sebelumnya: 100, latitude: -7.25, month: new Date().getMonth() + 1 };
 
 // Lindungi endpoint perintah dengan API key sederhana
 const requireKey = (req, res, next) =>
@@ -50,6 +52,45 @@ app.post('/api/sim/:id', (req, res) => {
 });
 app.get('/api/sim', (_, res) => res.json(Object.fromEntries(simParams)));
 
+// Parameter FWI tambahan per node. Suhu dan RH selalu diambil dari telemetri DHT22.
+app.get('/api/fwi/config/:id', (req, res) => {
+  if (!nodeIds.has(req.params.id)) return res.status(404).json({ error: 'node tidak dikenal' });
+  res.json({ nodeId: req.params.id, ...(fwiConfigs.get(req.params.id) || defaultFwiConfig) });
+});
+app.post('/api/fwi/config/:id', (req, res) => {
+  if (!nodeIds.has(req.params.id)) return res.status(404).json({ error: 'node tidak dikenal' });
+  const b = req.body || {};
+  const config = {
+    wind_speed: clamp(b.wind_speed, 0, 300), rainfall: clamp(b.rainfall, 0, 1000),
+    ffmc_sebelumnya: clamp(b.ffmc_sebelumnya, 0, 101), dmc_sebelumnya: clamp(b.dmc_sebelumnya, 0, 500),
+    dc_sebelumnya: clamp(b.dc_sebelumnya, 0, 2000), latitude: clamp(b.latitude, -90, 90),
+    month: Math.min(12, Math.max(1, Math.round(Number(b.month) || defaultFwiConfig.month)))
+  };
+  fwiConfigs.set(req.params.id, config);
+  io.emit('fwi-config', { nodeId: req.params.id, ...config });
+  res.json({ ok: true, nodeId: req.params.id, ...config });
+});
+
+
+// Proxy perhitungan FWI ke layanan Python agar file .pkl tidak dijalankan di Node.js.
+app.get('/api/fwi/health', async (_, res) => {
+  try {
+    const response = await fetch(`${process.env.FWI_SERVICE_URL || 'http://127.0.0.1:8001'}/health`);
+    const data = await response.json();
+    res.status(response.status).json(data);
+  } catch { res.status(503).json({ status: 'unavailable', error: 'Layanan Python FWI tidak dapat dihubungi' }); }
+});
+
+app.post('/api/fwi/predict', async (req, res) => {
+  try {
+    const response = await fetch(`${process.env.FWI_SERVICE_URL || 'http://127.0.0.1:8001'}/predict`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req.body || {})
+    });
+    const data = await response.json();
+    res.status(response.status).json(data);
+  } catch { res.status(503).json({ error: 'Layanan Python FWI tidak dapat dihubungi. Pastikan service FWI berjalan.' }); }
+});
+
 app.get('/health', (_, res) => res.json({ status: 'ok', service: 'rimbawaspada-api', mqtt: global.mqttConnected === true }));
 app.get('/api/status', (_, res) => res.json({
   mqttConnected: global.mqttConnected === true,
@@ -68,7 +109,25 @@ io.on('connection', (s) => {
 });
 
 startMqtt({
-  onTelemetry: (p) => io.emit('telemetry', withSim(p)),
+  onTelemetry: async (p) => {
+    let enriched = withSim(p);
+    if (p.sensorValid && Number.isFinite(p.temperature) && Number.isFinite(p.humidity)) {
+      const cfg = fwiConfigs.get(p.nodeId) || defaultFwiConfig;
+      try {
+        const r = await fetch(`${process.env.FWI_SERVICE_URL || 'http://127.0.0.1:8001'}/predict`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ temperature: p.temperature, humidity: p.humidity, ...cfg })
+        });
+        const fwi = await r.json();
+        if (r.ok && fwi.ok) {
+          const fwiRisk = fwi.fwi <= 1 ? 'RENDAH' : fwi.fwi <= 6 ? 'SEDANG' : fwi.fwi <= 13 ? 'TINGGI' : 'SANGAT TINGGI';
+          enriched = { ...enriched, fwi: fwi.fwi, fwiCategory: fwi.category, fwiComponents: fwi.components, fwiSource: fwi.source, fwiUpdatedAt: new Date().toISOString(), hotspot: fwiRisk, riskLevel: fwiRisk, riskSource: 'FWI' };
+        }
+        else enriched = { ...enriched, fwiError: fwi.detail || fwi.error || 'FWI gagal dihitung' };
+      } catch { enriched = { ...enriched, fwiError: 'Layanan FWI tidak tersedia' }; }
+    }
+    io.emit('telemetry', enriched);
+  },
   onAlert: (p) => io.emit('alert', p),
   onCmdAck: (a) => io.emit('cmd-ack', a),
   onGateway: (g) => io.emit('gateway-status', g),
