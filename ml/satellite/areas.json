@@ -3,6 +3,7 @@
     "id": "baluran_uji_1",
     "name": "TN Baluran - Area Pengujian 1",
     "bbox": [114.383040, -7.926090, 114.392110, -7.917110],
-    "node_ids": ["NODE-02"]
+    "node_ids": ["NODE-02"],
+    "node_locations": {"NODE-02": [-7.921600, 114.387575]}
   }
 ]

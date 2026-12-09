@@ -5,13 +5,19 @@ import sys
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
+
+import heatmap
+from hotspot_xgb import Classifier
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = Path(os.getenv("FWI_MODEL_PATH", BASE_DIR / "fwi_model.pkl"))
 app = FastAPI(title="HutanWaspada FWI Service", version="1.0.0")
 model = None
 model_error = None
+classifier = None
+classifier_error = None
 
 class FWIInput(BaseModel):
     temperature: float = Field(..., ge=-40, le=60)
@@ -23,6 +29,12 @@ class FWIInput(BaseModel):
     dc_sebelumnya: float = Field(..., ge=0)
     latitude: float = Field(..., ge=-90, le=90)
     month: int = Field(..., ge=1, le=12)
+    # opsional (simulasi manual); kosong = citra Sentinel-2 terbaru
+    ndvi_mean: float | None = Field(None, ge=-1, le=1)
+    ndmi_mean: float | None = Field(None, ge=-1, le=1)
+    ndmi_dry_pct: float | None = Field(None, ge=0, le=100)
+
+S2_KEYS = ("ndvi_mean", "ndmi_mean", "ndmi_dry_pct")
 
 # fwi_model.pkl dibuat dengan cloudpickle di Python 3.13. Bytecode fungsi di
 # dalamnya hanya valid untuk versi itu; versi lain bisa crash (access violation).
@@ -47,19 +59,45 @@ def load_model():
         model = None
         model_error = str(exc)
 
+def load_classifier():
+    global classifier, classifier_error
+    try:
+        classifier, classifier_error = Classifier(), None
+    except Exception as exc:
+        classifier, classifier_error = None, f"Model XGBoost gagal dimuat: {exc}"
+
 @app.on_event("startup")
 def startup():
     load_model()
+    load_classifier()
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_loaded": callable(model), "model_path": str(MODEL_PATH), "error": model_error}
+    return {"status": "ok", "model_loaded": callable(model), "model_path": str(MODEL_PATH), "error": model_error,
+            "xgb_loaded": classifier is not None, "xgb_error": classifier_error}
+
+class HeatPoint(BaseModel):
+    nodeId: str = Field(..., max_length=32)
+    hotspot: str | None = None
+    confidence: float | None = Field(None, ge=0, le=1)
+    source: str | None = Field(None, max_length=16)
+    fireState: str | None = Field(None, max_length=16)
+
+class HeatmapInput(BaseModel):
+    points: list[HeatPoint] = Field(default_factory=list, max_length=100)
+
+@app.post("/heatmap", response_class=HTMLResponse)
+def heatmap_view(payload: HeatmapInput):
+    return heatmap.render([p.model_dump() for p in payload.points])
 
 @app.post("/predict")
 def predict(payload: FWIInput):
     if not callable(model):
         raise HTTPException(status_code=503, detail=f"Model FWI belum siap: {model_error or 'model tidak ditemukan'}")
     try:
+        manual = [getattr(payload, k) for k in S2_KEYS]
+        if any(v is not None for v in manual) and None in manual:
+            raise HTTPException(status_code=422, detail="NDVI, NDMI dan % piksel kering harus diisi semua, atau kosongkan semua")
         result = model(
             temperature=payload.temperature,
             humidity=payload.humidity,
@@ -85,7 +123,17 @@ def predict(payload: FWIInput):
             category, color = "Tinggi", "kuning"
         else:
             category, color = "Sangat Tinggi", "merah"
-        return {"ok": True, "source": "fwi_model.pkl", "components": values, "fwi": fwi, "category": category, "color": color}
+        # klasifikasi hotspot XGBoost; bila gagal, FWI tetap dikembalikan beserta alasannya
+        xgb_result, xgb_error = None, classifier_error
+        if classifier is not None:
+            try:
+                weather = payload.model_dump(exclude=set(S2_KEYS))
+                s2 = {**dict(zip(S2_KEYS, manual)), "date": "manual"} if manual[0] is not None else None
+                xgb_result = classifier.classify(weather, s2=s2)
+            except Exception as exc:  # FWI tetap dikembalikan walau XGBoost gagal
+                xgb_error = str(exc)
+        return {"ok": True, "source": "fwi_model.pkl", "components": values, "fwi": fwi, "category": category,
+                "color": color, "xgb": xgb_result, "xgb_error": xgb_error}
     except HTTPException:
         raise
     except Exception as exc:

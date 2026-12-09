@@ -113,7 +113,7 @@ export function startMqtt({ onTelemetry, onAlert, onCmdAck, onGateway, onStatus 
   });
 
   // Tandai node OFFLINE jika tidak ada data. fireState terakhir dipertahankan
-  // dengan stale: true — status lapangan tidak diketahui, bukan NORMAL.
+  // dengan stale: true, status lapangan tidak diketahui, bukan NORMAL.
   setInterval(() => {
     for (const [id, t] of lastSeen) {
       if (Date.now() - t <= OFFLINE_MS) continue;

@@ -1,8 +1,59 @@
 @import "tailwindcss";
-:root{font-family:Inter,ui-sans-serif,system-ui;color:#e7f0e9;background:#07130f;font-synthesis:none}
-*{box-sizing:border-box}body{margin:0;min-width:320px;background:radial-gradient(ellipse at 70% 0%,#173528 0%,#07130f 55%)}
-button{cursor:pointer}.panel{background:linear-gradient(145deg,rgba(20,43,33,.94),rgba(10,25,20,.96));border:1px solid rgba(142,183,151,.14);border-radius:16px;box-shadow:0 14px 40px #0003}
-.muted{color:#91a99a}.smallcaps{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:#8ba494;font-weight:700}
-.navitem{display:flex;align-items:center;gap:12px;padding:11px 13px;border-radius:10px;color:#9ab0a0;font-size:13px;width:100%;text-align:left}.navitem.active,.navitem:hover{background:#244334;color:#e7f5e9}
-.pill{border-radius:999px;padding:5px 9px;font-size:10px;font-weight:800;letter-spacing:.08em}.metric{font-size:26px;font-weight:750;letter-spacing:-.04em}
-::-webkit-scrollbar{width:7px}::-webkit-scrollbar-thumb{background:#294638;border-radius:9px}
+
+/* Tema terang (revisi 1.1 atas permintaan pemilik). Semua warna teks >= 4,5:1 di --surface dan --bg. */
+:root {
+  --bg: #F3F6F2;  --surface: #FFFFFF;  --surface-2: #F1F5F1;
+  --border: #DDE4DE;  --border-strong: #B9C4BC;  --control-border: #8A978E;
+  --text: #17211B;  --text-muted: #4E5C53;  --text-subtle: #5C6961;
+  --risk-1: #187A4A;  --risk-2: #866300;  --risk-3: #B04A0C;  --risk-4: #C02A22;
+  --info: #1B6E9E;  --ok: var(--risk-1);  --warn: var(--risk-2);
+  --danger: var(--risk-4);  --unknown: var(--text-subtle);  --focus: #1F5C3F;
+  /* satu aksen identitas: hijau hutan, hanya untuk aksi utama dan tab aktif */
+  --accent: #1F5C3F;  --accent-soft: #E3EFE7;
+  --radius-sm: 8px;  --radius: 12px;
+  --shadow-alert: 0 8px 24px rgb(23 33 27 / .14);
+  color-scheme: light;
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  font-size: 14px; line-height: 1.57;
+  color: var(--text); background: var(--bg);
+}
+@theme inline {
+  --color-bg: var(--bg);  --color-surface: var(--surface);  --color-surface-2: var(--surface-2);
+  --color-line: var(--border);  --color-line-strong: var(--border-strong);  --color-control: var(--control-border);
+  --color-ink: var(--text);  --color-muted: var(--text-muted);  --color-subtle: var(--text-subtle);
+  --color-risk-1: var(--risk-1);  --color-risk-2: var(--risk-2);
+  --color-risk-3: var(--risk-3);  --color-risk-4: var(--risk-4);
+  --color-info: var(--info);  --color-warn: var(--warn);  --color-danger: var(--danger);
+  --color-accent: var(--accent);  --color-accent-soft: var(--accent-soft);
+}
+*{box-sizing:border-box}
+body { margin: 0; min-width: 320px; background: var(--bg); }
+
+@layer components {
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.panel-sim { border-style: dashed; border-color: var(--control-border); }
+.num { font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+a[href], button, select, summary, label[for], input[type=range], input[type=checkbox] { cursor: pointer; }
+button:disabled, select:disabled, input:disabled { cursor: not-allowed; opacity: .5; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: var(--radius-sm); font-size: 13px; font-weight: 600; border: 1px solid var(--control-border); color: var(--text); background: var(--surface); transition: background-color 150ms; }
+.btn:hover:not(:disabled) { background: var(--surface-2); }
+.btn:active:not(:disabled) { background: var(--border); }
+.btn-primary { background: var(--accent); color: #FFFFFF; border-color: var(--accent); }
+.btn-primary:hover:not(:disabled) { background: #174A32; }
+.btn-danger { border-color: var(--danger); color: var(--danger); }
+@media (max-width: 639px) { .btn { min-height: 44px; } }
+
+.input { width: 100%; min-height: 40px; border-radius: var(--radius-sm); border: 1px solid var(--control-border); background: var(--surface); padding: 0 10px; color: var(--text); font-size: 14px; }
+.input:disabled { background: var(--surface-2); opacity: 1; color: var(--text-muted); }
+
+.tab { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px; border-radius: var(--radius-sm); font-size: 14px; font-weight: 500; color: var(--text-muted); }
+.tab:hover { background: var(--surface-2); color: var(--text); }
+.tab[aria-current=page] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+}
+
+::-webkit-scrollbar { width: 8px; height: 8px } ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 8px }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

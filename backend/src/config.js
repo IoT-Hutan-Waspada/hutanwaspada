@@ -16,9 +16,9 @@ export const config = {
   nodeIds: list(process.env.NODE_IDS, 'NODE-01,NODE-02'),
   physicalNodes: list(process.env.PHYSICAL_NODES, 'NODE-02'),
   nodeOfflineMs: Number(process.env.NODE_OFFLINE_MS || 45000),
-  apiKey: process.env.API_KEY || '',
   fwiServiceUrl: (process.env.FWI_SERVICE_URL || 'http://127.0.0.1:8001').replace(/\/$/, ''),
-  fwiConfigFile: process.env.FWI_CONFIG_FILE || './data/fwi-config.json'
+  fwiConfigFile: process.env.FWI_CONFIG_FILE || './data/fwi-config.json',
+  telemetryDb: process.env.TELEMETRY_DB || './data/telemetry.db'
 };
 
 // Gagal di awal dengan pesan jelas, bukan diam-diam konek ke broker yang salah
@@ -30,4 +30,3 @@ if (missing.length) {
   console.error(`Konfigurasi belum lengkap di backend/.env: ${missing.join(', ')}`);
   process.exit(1);
 }
-if (!config.apiKey) console.warn('API_KEY kosong: endpoint perintah ke node akan selalu menolak (401).');

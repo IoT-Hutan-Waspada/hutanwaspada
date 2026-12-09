@@ -1,200 +1,326 @@
-import React,{useEffect,useRef,useState} from 'react';
-import {motion} from 'framer-motion';
-import {AreaChart,Area,LineChart,Line,XAxis,YAxis,Tooltip,ResponsiveContainer,CartesianGrid,Legend} from 'recharts';
-import {Activity,AlertTriangle,Flame,Radio,Droplets,LayoutDashboard,TreePine,Settings,History,ShieldCheck,Power,Satellite,Calculator} from 'lucide-react';
+import React,{useEffect,useId,useRef,useState} from 'react';
+import {AlertTriangle,Flame,Droplets,RefreshCw,X} from 'lucide-react';
 import {io} from 'socket.io-client';
 import ForestScene from './components/ForestScene';
+import {RISK,LEVELS,riskOf,COLOR,FIRE,ALARM_STATES,HIGH} from './lib/risk';
+import {fmtNum,fmtTemp,fmtPct,fmtTime,fmtDateTime,fmtAgo,isStale} from './lib/format';
 
-const levels=['RENDAH','SEDANG','TINGGI','SANGAT TINGGI'];
-const colors={'RENDAH':'#48d597','SEDANG':'#e7c64b','TINGGI':'#f39b45','SANGAT TINGGI':'#ff4e4e'};
-const fireColors={NORMAL:'#48d597',INDIKASI:'#e7c64b',TERKONFIRMASI:'#f39b45',PEMADAMAN:'#ff4e4e',PEMULIHAN:'#4fc3f7'};
-const NO_DATA='#6b7d73';
-const rc=h=>colors[h]||NO_DATA, fc=s=>fireColors[s]||NO_DATA;
 const API_URL=import.meta.env.VITE_API_URL||'http://localhost:4000';
 // Hanya node fisik yang ditampilkan: tidak ada node virtual / data sintetis
 const NODE_IDS=(import.meta.env.VITE_PHYSICAL_NODES||'NODE-02').split(',').map(s=>s.trim()).filter(Boolean);
-const LINE_COLORS=[['#f39b45','#57b8dc'],['#e7c64b','#8a9df1'],['#ff7b9c','#6be6a2']];
+const PAGES=['Dasbor','Log sensor'];
+const WATER_LOW=20;
 
 // Belum ada data sampai telemetri pertama dari gateway diterima
-const emptyNode=id=>({
- nodeId:id,temperature:null,humidity:null,hotspot:null,sensorValid:null,
- fireState:null,ledFire:false,ledSprinkler:false,
- rssi:null,snr:null,hop:null,via:null,
- loraConnected:false,stale:false,arahan:'Menunggu telemetri pertama dari gateway.',
- fwi:null,fwiCategory:null,fwiError:null,timestamp:null
-});
-const fmt=t=>t?new Date(t).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
-function risk(nodes){const i=Math.max(-1,...nodes.map(n=>levels.indexOf(n.hotspot)));return i<0?null:levels[i];}
+const emptyNode=id=>({nodeId:id,temperature:null,humidity:null,hotspot:null,sensorValid:null,fireState:null,ledFire:false,ledSprinkler:false,
+ rssi:null,snr:null,hop:null,via:null,loraConnected:false,arahan:'Menunggu telemetri pertama dari gateway.',fwi:null,fwiCategory:null,fwiError:null,timestamp:null});
+const toEvent=e=>({time:e.time,type:e.type,message:e.nodeId?`${e.nodeId}: ${e.message}`:e.message});
+const unknownOf=(n,now)=>!n.timestamp||!n.loraConnected||isStale(n.timestamp,now);
 
 function App(){
- const [nodes,setNodes]=useState(()=>NODE_IDS.map(emptyNode)),[selected,setSelected]=useState(null),[events,setEvents]=useState([{time:new Date().toISOString(),type:'info',message:'Dashboard dibuka. Menunggu data dari backend.'}]),[history,setHistory]=useState([]),[page,setPage]=useState('Dashboard'),[gateway,setGateway]=useState(false),[socketStatus,setSocketStatus]=useState(false),[mqttStatus,setMqttStatus]=useState(false),[cmdStatus,setCmdStatus]=useState({}),[fwiConfigs,setFwiConfigs]=useState({});
- const overall=risk(nodes);
- // Pompa mengikuti status perangkat (ledSprinkler); risiko tinggi hanya SIAGA
- const pump=nodes.some(n=>n.ledSprinkler);
- const siaga=['TINGGI','SANGAT TINGGI'].includes(overall);
- const fireNow=nodes.find(n=>['INDIKASI','TERKONFIRMASI','PEMADAMAN'].includes(n.fireState))||nodes.find(n=>n.fireState==='PEMULIHAN');
- const addEvent=(type,message)=>setEvents(e=>[{time:new Date().toISOString(),type,message},...e].slice(0,40));
+ const [page,setPage]=useState('Dasbor');
+ const [nodes,setNodes]=useState(()=>NODE_IDS.map(emptyNode));
+ const [events,setEvents]=useState([]),[eventsState,setEventsState]=useState('loading'),[eventsTry,setEventsTry]=useState(0);
+ const [cmdStatus,setCmdStatus]=useState({}),[fwiConfigs,setFwiConfigs]=useState({});
+ // Status sistem dari pengecekan nyata; null = belum pernah diterima (Tidak diketahui)
+ const [sys,setSys]=useState({mqtt:null,gateway:null,fwi:null});
+ const [toasts,setToasts]=useState([]);
+ const [notifPerm,setNotifPerm]=useState(()=>typeof Notification==='undefined'?'unsupported':Notification.permission);
+ const [now,setNow]=useState(Date.now());
+ // Sensor air tadah hujan belum ada di alat: null = tidak diukur ("-"), angka = simulasi
+ const [water,setWater]=useState(()=>{const s=localStorage.getItem('rw_water');return s===null||s===''||!Number.isFinite(Number(s))?null:Number(s)});
+ const prevWater=useRef(water);
+
+ function notify(e){if(!['danger','warning','pump'].includes(e.type))return;const id=Math.random();setToasts(t=>[...t.slice(-3),{...e,id}]);setTimeout(()=>setToasts(t=>t.filter(x=>x.id!==id)),9000);
+  if(typeof Notification!=='undefined'&&Notification.permission==='granted'&&e.type==='danger')new Notification('RIMBAWASPADA',{body:e.message})}
+ function postEvent(type,message){fetch(`${API_URL}/api/events`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({type,message})}).then(r=>{if(!r.ok)throw 0}).catch(()=>{const e={time:new Date().toISOString(),type,message:message+' (lokal, tidak tersimpan)'};setEvents(o=>[e,...o]);notify(e)})}
 
  const applyTelemetry=(incoming)=>{
   if(!NODE_IDS.includes(incoming?.nodeId))return;
-  setNodes(old=>old.map(n=>n.nodeId!==incoming.nodeId?n:{
-   ...n,...incoming,
+  setNodes(old=>old.map(n=>n.nodeId!==incoming.nodeId?n:{...n,...incoming,
    // Pertahankan nilai lama bila sensor tidak valid
    temperature:incoming.sensorValid===false?n.temperature:incoming.temperature??n.temperature,
    humidity:incoming.sensorValid===false?n.humidity:incoming.humidity??n.humidity,
-   hotspot:levels.includes(incoming.hotspot)?incoming.hotspot:n.hotspot,
-   fwi:Number.isFinite(incoming.fwi)?incoming.fwi:n.fwi,
-   fwiCategory:incoming.fwiCategory??n.fwiCategory,
-   timestamp:incoming.timestamp||new Date().toISOString()
-  }));
-  if(incoming.loraConnected!==false&&incoming.sensorValid&&Number.isFinite(incoming.temperature)){
-   const id=incoming.nodeId;
-   setHistory(h=>[...h.slice(-59),{time:fmt(incoming.timestamp||new Date()),[`t_${id}`]:incoming.temperature,[`h_${id}`]:incoming.humidity}]);
-  }
+   hotspot:LEVELS.includes(incoming.hotspot)?incoming.hotspot:n.hotspot,
+   fwi:Number.isFinite(incoming.fwi)?incoming.fwi:n.fwi,fwiCategory:incoming.fwiCategory??n.fwiCategory,
+   timestamp:incoming.timestamp||new Date().toISOString()}));
  };
 
  async function sendCmd(nodeId,cmd){
-  if(cmd!=='clear'&&!window.confirm(`Kirim perintah ${cmd.toUpperCase()} ke ${nodeId}?`))return;
-  setCmdStatus(s=>({...s,[nodeId]:{cmd,status:'mengirim...'}}));
+  const ask={fire:`Kirim simulasi api ke ${nodeId}?`,reset:`Reset ${nodeId} ke NORMAL dan matikan semua LED?`}[cmd];
+  if(ask&&!window.confirm(ask))return;
+  setCmdStatus(s=>({...s,[nodeId]:{cmd,status:'mengirim ...'}}));
   try{
-   const r=await fetch(`${API_URL}/api/nodes/${nodeId}/cmd`,{method:'POST',headers:{'Content-Type':'application/json','x-api-key':import.meta.env.VITE_API_KEY||''},body:JSON.stringify({cmd})});
+   const r=await fetch(`${API_URL}/api/nodes/${nodeId}/cmd`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})});
    if(!r.ok){const e=await r.json().catch(()=>({}));setCmdStatus(s=>({...s,[nodeId]:{cmd,status:`ditolak backend${e.error?` (${e.error})`:''}`}}))}
-   else setCmdStatus(s=>({...s,[nodeId]:{cmd,status:'terkirim ke gateway, menunggu ACK node...'}}));
+   else setCmdStatus(s=>({...s,[nodeId]:{cmd,status:'terkirim ke gateway, menunggu ACK node'}}));
   }catch{setCmdStatus(s=>({...s,[nodeId]:{cmd,status:'backend tidak dapat dihubungi'}}))}
  }
 
  useEffect(()=>{const socket=io(import.meta.env.VITE_SOCKET_URL||'http://localhost:4000');
-  socket.on('connect',()=>setSocketStatus(true));
-  socket.on('disconnect',()=>{setSocketStatus(false);setMqttStatus(false)});
-  socket.on('system-status',s=>setMqttStatus(!!s.mqttConnected));
+  const at=()=>new Date().toISOString();
+  socket.on('disconnect',()=>setSys(s=>({...s,mqtt:null,gateway:null})));
+  socket.on('system-status',s=>setSys(o=>({...o,mqtt:{ok:!!s.mqttConnected,at:at()}})));
+  socket.on('gateway-status',g=>setSys(o=>({...o,gateway:{ok:g.status==='online',at:at()}})));
   socket.on('telemetry',applyTelemetry);
-  socket.on('alert',(a)=>{applyTelemetry(a);addEvent(a.fireState==='NORMAL'?'info':'danger',`[${a.nodeId}] ${a.fireState} — ${a.arahan}`)});
-  socket.on('cmd-ack',(a)=>{setCmdStatus(s=>({...s,[a.nodeId]:{cmd:a.cmd,status:a.status==='delivered'?'diterima node ✓':'GAGAL (tidak ada ACK)'}}));addEvent(a.status==='delivered'?'info':'warning',`Perintah ${a.cmd} ke ${a.nodeId}: ${a.status}`)});
-  socket.on('gateway-status',(g)=>{setGateway(g.status==='online');addEvent(g.status==='online'?'info':'warning',`Gateway ${g.id||''} ${g.status}`)});
+  socket.on('alert',applyTelemetry);
+  socket.on('cmd-ack',a=>setCmdStatus(s=>({...s,[a.nodeId]:{cmd:a.cmd,status:a.status==='delivered'?'diterima node':'gagal, tidak ada ACK'}})));
+  socket.on('event',raw=>{const e=toEvent(raw);setEvents(old=>[e,...old].slice(0,300));notify(e)});
   socket.on('fwi-config-all',setFwiConfigs);
-  socket.on('fwi-config',(c)=>setFwiConfigs(o=>({...o,[c.nodeId]:c})));
-  return()=>socket.disconnect()},[]);
+  socket.on('fwi-config',c=>setFwiConfigs(o=>({...o,[c.nodeId]:c})));
+  const fwiCheck=()=>fetch(`${API_URL}/api/fwi/health`).then(async r=>{const d=await r.json().catch(()=>({}));setSys(o=>({...o,fwi:{ok:r.ok&&d.model_loaded!==false,at:at(),data:d}}))}).catch(()=>setSys(o=>({...o,fwi:{ok:false,at:at()}})));
+  fwiCheck();const t1=setInterval(fwiCheck,30000),t2=setInterval(()=>setNow(Date.now()),5000);
+  return()=>{socket.disconnect();clearInterval(t1);clearInterval(t2)}},[]);
 
- useEffect(()=>{const prev=window.__fgPump; if(prev!==undefined&&prev!==pump)addEvent('pump',`Pompa ${pump?'MENYALA — sprinkler aktif dari perangkat':'MATI'}`);window.__fgPump=pump},[pump]);
- useEffect(()=>{const prev=window.__fgRisk;if(prev&&overall&&prev!==overall)addEvent(overall==='SANGAT TINGGI'?'danger':overall==='TINGGI'?'warning':'info',`Risiko keseluruhan berubah menjadi ${overall}${siaga?' — SIAGA, pompa standby':''}`);window.__fgRisk=overall},[overall]);
+ // riwayat kejadian dari backend (SQLite); kejadian baru masuk lewat socket 'event'
+ useEffect(()=>{setEventsState('loading');fetch(`${API_URL}/api/events?limit=200`).then(r=>r.ok?r.json():Promise.reject()).then(list=>{setEvents(e=>[...e,...list.map(toEvent)]);setEventsState('ok')}).catch(()=>setEventsState('error'))},[eventsTry]);
 
- const active=nodes.filter(n=>n.loraConnected).length,warning=nodes.filter(n=>levels.indexOf(n.hotspot)>=1).length;
- const selectedNode=nodes.find(n=>n.nodeId===selected);
- const statusOk=socketStatus&&mqttStatus;
- const lastUpdate=nodes.map(n=>n.timestamp).filter(Boolean).sort().pop();
- return <div className="min-h-screen md:flex">
-  <aside className="hidden w-[220px] shrink-0 border-r border-white/5 bg-[#081711] p-4 md:flex md:flex-col"><div className="mb-9 flex items-center gap-3 px-2"><div className="rounded-xl bg-emerald-500/15 p-2 text-emerald-300"><TreePine size={23}/></div><div><div className="text-sm font-black tracking-wider">FOREST GUARD</div><div className="smallcaps">Early fire detection</div></div></div><div className="smallcaps mb-3 px-3">Workspace</div>{[[LayoutDashboard,'Dashboard'],[Satellite,'Node monitoring'],[Calculator,'Simulasi FWI'],[Activity,'Analitik'],[History,'Riwayat kejadian'],[Settings,'Pengaturan']].map(([I,n])=><button key={n} className={`navitem ${page===n?'active':''}`} onClick={()=>setPage(n)}><I size={16}/>{n}</button>)}<div className="mt-auto rounded-xl border border-emerald-900/60 bg-emerald-950/40 p-3"><div className="flex items-center gap-2 text-xs text-emerald-200"><ShieldCheck size={15}/> System protected</div><p className="mt-2 text-[10px] leading-4 text-emerald-100/50">Sprinkler adalah mitigasi awal, bukan pengganti petugas pemadam.</p></div></aside>
-  <main className="min-w-0 flex-1 p-4 md:p-7">
-   <header className="mb-6 flex flex-wrap items-center justify-between gap-4"><div><div className="smallcaps mb-1">Forest surveillance / Indonesia</div><h1 className="text-2xl font-bold tracking-tight">Monitoring Dashboard</h1><p className="mt-1 text-xs muted">Sistem deteksi dini kebakaran hutan berbasis LoRa Gateway</p></div><div className="flex flex-wrap items-center gap-2"><span className="flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs"><span className={`h-2 w-2 rounded-full ${statusOk?'bg-emerald-400':'bg-red-400'}`}/>{!socketStatus?'MENUNGGU BACKEND':mqttStatus?'MQTT TERHUBUNG':'BACKEND OK · MQTT TERPUTUS'}</span><span className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-bold text-emerald-200">REAL-TIME</span></div></header>
-   {page==='Dashboard'||page==='Node monitoring'?<>
-    {fireNow&&<section className="mb-5 rounded-xl border p-4" style={{borderColor:fc(fireNow.fireState),background:fc(fireNow.fireState)+'18'}}>
-     <div className="smallcaps">{fireNow.fireState==='PEMULIHAN'?'PASCAKEJADIAN':'ALARM KEBAKARAN'} · {fireNow.nodeId}{fireNow.stale?' · DATA TERAKHIR (node offline)':''}</div>
-     <div className="text-xl font-black" style={{color:fc(fireNow.fireState)}}>{fireNow.fireState}</div>
-     <p className="mt-1 text-sm">{fireNow.arahan}</p>
-    </section>}
-    {!fireNow&&siaga&&<section className="mb-5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
-     <div className="smallcaps">PERINGATAN RISIKO (bukan alarm api)</div>
-     <p className="mt-1 text-sm">Risiko {overall}: siagakan perangkat dan tingkatkan patroli. Pompa tetap standby.</p>
-    </section>}
-    <section className="mb-5 grid grid-cols-2 gap-3 xl:grid-cols-4">
-     <Metric icon={Flame} label="Risiko keseluruhan" value={overall||'—'} color={rc(overall)} sub={overall?'Prediksi kerawanan, bukan bukti api':'Belum ada data sensor'}/>
-     <Metric icon={Radio} label="Node sensor aktif" value={`${active} / ${nodes.length}`} color="#55d99a" sub="Koneksi LoRa"/>
-     <Metric icon={AlertTriangle} label="Node peringatan" value={warning} color="#f1bd54" sub="Risiko sedang hingga sangat tinggi"/>
-     <Metric icon={Power} label="Status pompa air" value={pump?'ON':siaga?'SIAGA':'OFF'} color={pump?'#54d99a':siaga?'#f1bd54':'#91a99a'} sub={pump?'Aktif — kebakaran terkonfirmasi':siaga?'SIAGA — risiko tinggi, pompa standby':'Standby'}/>
-    </section>
-    <section className="panel mb-5 overflow-hidden"><div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 px-5 py-4"><div><div className="font-semibold">Live 3D Forest Digital Twin</div><div className="mt-1 text-[11px] muted">Bola = risiko (FWI) · cincin = status kebakaran · klik node untuk detail</div></div><div className="flex gap-3 text-[10px]">{levels.map(l=><span key={l} className="flex items-center gap-1"><i className="h-2 w-2 rounded-full" style={{background:colors[l]}}/>{l}</span>)}</div></div><ForestScene nodes={nodes} onSelect={setSelected}/><div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 text-[10px] muted"><span>{NODE_IDS.map(id=>`● ${id} `).join(' ')}&nbsp; ◆ LORA GATEWAY &nbsp; <span style={{color:pump?'#4fc3f7':undefined}}>💧 POMPA {pump?`ON — SPRINKLER ${nodes.filter(n=>n.ledSprinkler).map(n=>n.nodeId).join(', ')}`:'OFF'}</span></span><span>Three.js · Interactive 3D environment</span></div></section>
-    <section className="mb-5 grid gap-4 lg:grid-cols-2">{nodes.map(n=><NodeCard key={n.nodeId} node={n} onClick={()=>setSelected(n.nodeId)}/>)}</section>
-    <section className="mb-5 grid gap-4 lg:grid-cols-2">{nodes.map(n=><FireCmdPanel key={n.nodeId} node={n} status={cmdStatus[n.nodeId]} onCmd={sendCmd}/>)}</section>
-    <section className="mb-5 grid gap-4 xl:grid-cols-[1.5fr_1fr]"><div className="panel p-5"><div className="mb-4 flex items-center justify-between"><div><div className="font-semibold">Tren kondisi lingkungan</div><div className="text-[11px] muted">Telemetri DHT22 · 60 paket terakhir sesi ini</div></div><span className="pill bg-emerald-500/10 text-emerald-300">LIVE</span></div>{history.length===0?<div className="grid h-[400px] place-items-center text-sm muted">Belum ada telemetri yang diterima.</div>:<><div className="h-[230px]"><ResponsiveContainer width="100%" height="100%"><LineChart data={history}><CartesianGrid stroke="#294438" strokeDasharray="3 3"/><XAxis dataKey="time" tick={{fill:'#8ba494',fontSize:10}}/><YAxis tick={{fill:'#8ba494',fontSize:10}}/><Tooltip contentStyle={{background:'#10251b',border:'1px solid #345441',borderRadius:8}}/><Legend/>{NODE_IDS.map((id,i)=><Line key={id} type="monotone" dataKey={`t_${id}`} name={`Suhu ${id} (°C)`} stroke={LINE_COLORS[i%3][0]} dot={false} connectNulls/>)}</LineChart></ResponsiveContainer></div><div className="mt-3 h-[170px]"><ResponsiveContainer width="100%" height="100%"><AreaChart data={history}><CartesianGrid stroke="#294438" strokeDasharray="3 3"/><XAxis dataKey="time" tick={{fill:'#8ba494',fontSize:10}}/><YAxis domain={[0,100]} tick={{fill:'#8ba494',fontSize:10}}/><Tooltip contentStyle={{background:'#10251b',border:'1px solid #345441',borderRadius:8}}/><Legend/>{NODE_IDS.map((id,i)=><Area key={id} type="monotone" dataKey={`h_${id}`} name={`Kelembapan ${id} (%)`} stroke={LINE_COLORS[i%3][1]} fill={LINE_COLORS[i%3][1]} fillOpacity={.12} connectNulls/>)}</AreaChart></ResponsiveContainer></div></>}</div>
-     <div className="flex flex-col gap-4"><div className="panel p-5"><div className="mb-4 flex items-center justify-between"><div className="font-semibold">Komunikasi sistem</div><Satellite size={18} className="text-emerald-300"/></div>{nodes.map(n=><FlowRow key={n.nodeId} label={n.nodeId} state={n.loraConnected}/>)}<FlowRow label="LoRa Gateway" state={gateway}/><FlowRow label="MQTT Broker" state={mqttStatus}/><FlowRow label="Backend" state={socketStatus}/><div className="mt-4 rounded-lg bg-black/20 p-3 text-center text-[10px] font-semibold tracking-widest text-emerald-200">NODE ⇄ LORA ⇄ GATEWAY ⇄ MQTT ⇄ BACKEND ⇄ WEB</div></div>
-      <div className="panel p-5"><div className="mb-3 flex items-center justify-between"><div className="font-semibold">Status pompa air</div><Droplets className={pump?'animate-pulse text-sky-300':'text-slate-500'}/></div><div className="flex items-center justify-between"><div><div className="text-3xl font-black" style={{color:pump?'#55c8ed':siaga?'#f1bd54':'#91a99a'}}>{pump?'PUMP ON':siaga?'SIAGA':'PUMP OFF'}</div><div className="mt-1 text-[11px] muted">{pump?'Mengikuti sprinkler perangkat (PB11)':siaga?'Risiko tinggi — pompa standby, belum ada api terkonfirmasi':'Standby'}</div></div><div className={`grid h-14 w-14 place-items-center rounded-full ${pump?'bg-sky-400/15 text-sky-300':'bg-white/5 text-slate-500'}`}><Droplets size={27}/></div></div>{pump&&<div className="mt-4 h-1.5 overflow-hidden rounded-full bg-sky-950"><div className="h-full w-full animate-pulse rounded-full bg-sky-400"/></div>}<p className="mt-4 border-t border-white/5 pt-3 text-[10px] muted">Pompa tidak dapat dinyalakan manual dari web. Pompa hanya aktif saat node melaporkan kebakaran terkonfirmasi (PEMADAMAN/PEMULIHAN).</p></div></div></section>
-    <section className="panel p-5"><div className="mb-4 flex items-center justify-between"><div><div className="font-semibold">Notifikasi & riwayat kejadian</div><div className="text-[11px] muted">Aktivitas sistem terbaru</div></div><History size={17} className="muted"/></div><div className="space-y-2">{events.slice(0,6).map((e,i)=><EventRow key={i} e={e}/>)}</div></section>
-   </>:page==='Simulasi FWI'?<FwiPanel nodes={nodes} configs={fwiConfigs}/>:page==='Analitik'?<section className="panel p-6"><h2 className="mb-4 text-lg font-bold">Analitik sensor</h2><p className="muted text-sm">Grafik suhu dan kelembapan pada Dashboard berasal dari telemetri DHT22 node fisik dan disimpan sementara di memori browser selama sesi berjalan. FWI dihitung backend dari suhu/RH DHT22 ditambah parameter cuaca yang diisi operator di menu Simulasi FWI.</p></section>:page==='Riwayat kejadian'?<section className="panel p-5"><h2 className="mb-4 font-bold">Semua kejadian</h2>{events.map((e,i)=><div key={i} className="border-b border-white/5 py-3 text-sm"><div>{e.message}</div><div className="mt-1 text-xs muted">{new Date(e.time).toLocaleString('id-ID')}</div></div>)}</section>:<section className="panel p-5"><h2 className="font-bold">Pengaturan koneksi</h2><p className="mt-2 text-sm muted">Browser terhubung ke backend melalui Socket.IO (<code>VITE_SOCKET_URL</code>) dan REST (<code>VITE_API_URL</code>). Browser tidak terhubung langsung ke broker MQTT. Restart Vite setelah mengubah frontend/.env.</p><p className="mt-3 text-xs">Node fisik: <code>{NODE_IDS.join(', ')}</code></p><ul className="mt-3 space-y-1 text-xs"><li><code>forest/nodes/+/telemetry</code> — telemetri ±15 s</li><li><code>forest/nodes/+/alert</code> — perubahan status kebakaran</li><li><code>forest/nodes/+/cmd</code> — perintah dari backend</li><li><code>forest/nodes/+/cmd/ack</code> — hasil perintah</li><li><code>forest/gateway/+/status</code> — status gateway</li></ul></section>}
-   <footer className="mt-6 flex flex-wrap justify-between gap-2 text-[10px] muted"><span>FOREST GUARD · IoT EARLY FIRE DETECTION SYSTEM</span><span>Data real-time · Last update {fmt(lastUpdate)}</span></footer>
-  </main>
-  {selectedNode&&<div className="fixed inset-0 z-50 flex justify-end bg-black/60" onClick={()=>setSelected(null)}><motion.div initial={{x:400}} animate={{x:0}} className="h-full w-full max-w-md overflow-y-auto border-l border-white/10 bg-[#0b1c14] p-6" onClick={e=>e.stopPropagation()}>
-   <div className="mb-6 flex items-center justify-between"><div><div className="smallcaps">Sensor node detail · FISIK</div><h2 className="text-xl font-bold">{selectedNode.nodeId}</h2></div><button onClick={()=>setSelected(null)} className="rounded-lg bg-white/5 px-3 py-2 text-sm">Tutup ✕</button></div>
-   {!selectedNode.timestamp?<div className="mb-4 rounded-xl border border-white/10 bg-white/5 p-3 text-sm muted">Belum ada telemetri dari node ini.</div>:!selectedNode.loraConnected&&<div className="mb-4 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-200">OFFLINE — status lapangan tidak diketahui. Nilai di bawah adalah data terakhir.</div>}
-   <div className="mb-3 grid grid-cols-2 gap-3">
-    <div className="rounded-xl p-4" style={{background:rc(selectedNode.hotspot)+'18',border:`1px solid ${rc(selectedNode.hotspot)}55`}}><div className="smallcaps">Status kerawanan</div><div className="mt-1 text-xl font-black" style={{color:rc(selectedNode.hotspot)}}>{selectedNode.hotspot||'—'}</div></div>
-    <div className="rounded-xl p-4" style={{background:fc(selectedNode.fireState)+'18',border:`1px solid ${fc(selectedNode.fireState)}55`}}><div className="smallcaps">Status kebakaran</div><div className="mt-1 text-xl font-black" style={{color:fc(selectedNode.fireState)}}>{selectedNode.fireState||'—'}</div></div>
+ useEffect(()=>{if(water===null)localStorage.removeItem('rw_water');else localStorage.setItem('rw_water',water);
+  const zone=w=>w<=0?2:w<=WATER_LOW?1:0,prev=prevWater.current;prevWater.current=water;
+  if(prev!=null&&water!=null&&zone(prev)!==zone(water))postEvent(water<=0?'danger':water<=WATER_LOW?'warning':'info',water<=0?'Simulasi: air habis. Tadah hujan kosong, sprinkler tidak bisa menyemprot.':water<=WATER_LOW?`Simulasi: air hampir habis (${water}%).`:`Simulasi: air tersedia kembali (${water}%).`)},[water]);
+
+ const fireNode=nodes.find(n=>ALARM_STATES.includes(n.fireState))||nodes.find(n=>n.fireState==='PEMULIHAN');
+ const overall=(()=>{const i=Math.max(-1,...nodes.map(n=>LEVELS.indexOf(n.hotspot)));return i<0?null:LEVELS[i]})();
+ return <div className="min-h-screen">
+  <header className="sticky top-0 z-30 border-b border-line bg-surface">
+   <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2 md:px-6">
+    <Wordmark/>
+    <nav aria-label="Navigasi utama" className="flex gap-1">{PAGES.map(n=><button key={n} aria-current={page===n?'page':undefined} className="tab" onClick={()=>setPage(n)}>{n}</button>)}</nav>
+    <div className="ml-auto"><SystemStatus sys={sys}/></div>
    </div>
-   <div className="mb-5 panel p-3 text-sm"><div className="smallcaps">Arahan petugas</div><p className="mt-1">{selectedNode.arahan}</p></div>
-   <div className="grid grid-cols-2 gap-3"><Detail label="Suhu" value={selectedNode.sensorValid===false?'— (sensor gagal)':selectedNode.temperature!=null?`${selectedNode.temperature} °C`:'—'}/><Detail label="Kelembapan" value={selectedNode.sensorValid===false?'— (sensor gagal)':selectedNode.humidity!=null?`${selectedNode.humidity} %`:'—'}/><Detail label="Komunikasi LoRa" value={selectedNode.loraConnected?'Terhubung':'Terputus'}/><Detail label="Pompa sistem" value={selectedNode.ledSprinkler?'ON':'OFF'}/><Detail label="LED api" value={selectedNode.ledFire?'NYALA':'mati'}/><Detail label="Sumber risiko" value={selectedNode.riskSource==='FWI'?'FWI':selectedNode.source?(selectedNode.source.startsWith('ml')?'ML':'Aturan')+(selectedNode.confidence!=null?` · ${Math.round(selectedNode.confidence*100)}%`:''):'—'}/><Detail label="Sinyal LoRa" value={selectedNode.rssi!=null?`${selectedNode.rssi} dBm · SNR ${selectedNode.snr??'-'}`:'-'}/><Detail label="Jalur" value={selectedNode.hop!=null?`${selectedNode.hop} hop${selectedNode.via&&selectedNode.via!==selectedNode.nodeId?` via ${selectedNode.via}`:''}`:'-'}/></div>
-   <div className="mt-5 panel p-4"><div className="smallcaps">Fire Weather Index</div>{Number.isFinite(selectedNode.fwi)?<><p className="mt-2 text-2xl font-black text-amber-200">{selectedNode.fwi.toFixed(2)} <span className="text-sm">{selectedNode.fwiCategory}</span></p>{selectedNode.fwiComponents&&<div className="mt-2 grid grid-cols-3 gap-2 text-xs">{Object.entries(selectedNode.fwiComponents).map(([k,v])=><div key={k} className="rounded bg-black/20 p-2"><div className="muted">{k}</div><b>{Number(v).toFixed(2)}</b></div>)}</div>}</>:<p className="mt-2 text-sm muted">{selectedNode.fwiError||'Belum dihitung'}</p>}<div className="mt-3 smallcaps">Pembaruan terakhir</div><p className="mt-1 text-sm">{selectedNode.timestamp?new Date(selectedNode.timestamp).toLocaleString('id-ID'):'—'}</p></div>
-   <div className="mt-5"><div className="mb-2 font-semibold">Riwayat sampel sesi</div>{history.filter(h=>h[`t_${selectedNode.nodeId}`]!=null).slice(-8).reverse().map((h,i)=><div key={i} className="flex justify-between border-b border-white/5 py-2 text-xs"><span className="muted">{h.time}</span><span>{h[`t_${selectedNode.nodeId}`]} °C · {h[`h_${selectedNode.nodeId}`]} %</span></div>)}</div>
-  </motion.div></div>}
+  </header>
+  <div className="fixed right-4 top-20 z-50 flex w-[min(340px,calc(100vw-2rem))] flex-col gap-2" aria-live="polite">{toasts.map(t=><Toast key={t.id} t={t} onClose={()=>setToasts(x=>x.filter(y=>y.id!==t.id))}/>)}</div>
+  <main className="mx-auto max-w-[1600px] p-4 md:p-6">
+   <h1 className="sr-only">RIMBAWASPADA, {page}</h1>
+   {fireNode?<FireBanner node={fireNode} unknown={unknownOf(fireNode,now)}/>:HIGH.includes(overall)&&<RiskBanner risk={overall}/>}
+   {page==='Dasbor'?<Workspace {...{nodes,now,water,setWater,events,eventsState,cmdStatus,notifPerm,setNotifPerm}} configs={fwiConfigs} onCmd={sendCmd} health={sys.fwi?.data} onRetryEvents={()=>setEventsTry(x=>x+1)}/>
+    :<SensorLog nodes={nodes} now={now}/>}
+   <footer className="mt-8 flex flex-wrap justify-between gap-2 text-xs text-subtle"><span>Tim Hutan Waspada · Sistem Peringatan Dini Kebakaran Hutan Lahan Mineral</span><span>Pembaruan terakhir {fmtTime(nodes.map(n=>n.timestamp).filter(Boolean).sort().pop())}</span></footer>
+  </main>
  </div>
 }
 
-function FireCmdPanel({node,status,onCmd}){
- return <div className="panel p-5">
-  <div className="flex items-center justify-between"><div className="font-semibold">Simulasi kebakaran — {node.nodeId}</div><span className="pill bg-white/5 text-[10px]">KE PERANGKAT</span></div>
-  <div className="mt-2 text-2xl font-black" style={{color:fc(node.fireState)}}>{node.fireState||'—'}</div>
-  <div className="mt-1 text-[11px] muted">LED api (PB10): {node.ledFire?(node.fireState==='INDIKASI'?'BERKEDIP':'NYALA'):'mati'} · Sprinkler (PB11): {node.ledSprinkler?'NYALA':'mati'}</div>
-  <div className="mt-4 grid grid-cols-3 gap-2">
-   <button onClick={()=>onCmd(node.nodeId,'fire')} className="rounded-lg bg-red-500/20 py-2 text-xs text-red-200">🔥 Simulasikan api</button>
-   <button onClick={()=>onCmd(node.nodeId,'clear')} className="rounded-lg bg-sky-500/20 py-2 text-xs text-sky-200">Api padam</button>
-   <button onClick={()=>onCmd(node.nodeId,'reset')} className="rounded-lg bg-white/5 py-2 text-xs">Reset</button>
-  </div>
-  <p className="mt-2 text-[10px] muted">Perintah dikirim backend → EMQX → gateway → LoRa → STM32. Status di atas berubah hanya setelah node melapor balik.</p>
-  {status&&<div className="mt-3 text-[11px] muted">Perintah {status.cmd}: {status.status}</div>}
- </div>;
-}
-
-const FWI_FIELDS=[['wind_speed','Kecepatan angin','km/jam',0,300,0.1],['rainfall','Curah hujan 24 jam','mm',0,1000,0.1],['ffmc_sebelumnya','FFMC sebelumnya','',0,101,0.1],['dmc_sebelumnya','DMC sebelumnya','',0,500,0.1],['dc_sebelumnya','DC sebelumnya','',0,2000,0.1],['latitude','Latitude','derajat',-90,90,0.0001]];
+/* ===== Dasbor 3 kolom: kiri isi sensor, tengah digital twin, kanan hasil FWI/XGBoost + heatmap ===== */
+const DHT_FIELDS=[['temperature','Suhu','°C',-40,60,0.1],['humidity','Kelembapan (RH)','%',0,100,0.1]];
+const SIM_FIELDS=[['wind_speed','Kecepatan angin','km/jam',0,300,0.1],['rainfall','Curah hujan 24 jam','mm',0,1000,0.1],['ffmc_sebelumnya','FFMC kemarin','',0,101,0.1],['dmc_sebelumnya','DMC kemarin','',0,500,0.1],['dc_sebelumnya','DC kemarin','',0,2000,0.1],['latitude','Latitude','derajat',-90,90,0.0001]];
+const SAT_FIELDS=[['ndvi_mean','NDVI','-1 sampai 1',-1,1,0.001],['ndmi_mean','NDMI','-1 sampai 1',-1,1,0.001],['ndmi_dry_pct','Piksel kering','%',0,100,0.1]];
+const PARAM_KEYS=['wind_speed','rainfall','ffmc_sebelumnya','dmc_sebelumnya','dc_sebelumnya','latitude','month'];
 const MONTHS=['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
-const fwiColor={Rendah:'#60a5fa',Sedang:'#4ade80',Tinggi:'#facc15','Sangat Tinggi':'#f87171'};
-const blankParams=()=>({wind_speed:'',rainfall:'',ffmc_sebelumnya:'',dmc_sebelumnya:'',dc_sebelumnya:'',latitude:'',month:new Date().getMonth()+1});
+// nilai awal standar CFFDRS (FFMC 85, DMC 6, DC 15) bila belum ada hitungan hari sebelumnya
+const DEFAULTS={temperature:'',humidity:'',wind_speed:'',rainfall:0,ffmc_sebelumnya:85,dmc_sebelumnya:6,dc_sebelumnya:15,latitude:-7.9216,month:new Date().getMonth()+1,ndvi_mean:'',ndmi_mean:'',ndmi_dry_pct:''};
+const numeric=o=>Object.fromEntries(Object.entries(o).map(([k,v])=>[k,Number(v)]));
+// konfigurasi lama dengan kode kemarin 0 semua dianggap belum diisi, supaya nilai awal 85/6/15 tidak tertimpa
+const fromCfg=cfg=>!cfg||(!+cfg.ffmc_sebelumnya&&!+cfg.dmc_sebelumnya&&!+cfg.dc_sebelumnya)?{}:Object.fromEntries(PARAM_KEYS.filter(k=>cfg[k]!=null).map(k=>[k,cfg[k]]));
 
-function FwiPanel({nodes,configs}){
+function Workspace({nodes,now,water,setWater,events,eventsState,cmdStatus,notifPerm,setNotifPerm,configs,onCmd,health,onRetryEvents}){
  const [target,setTarget]=useState(NODE_IDS[0]);
  const node=nodes.find(n=>n.nodeId===target);
- const [params,setParams]=useState(blankParams);
- const [manual,setManual]=useState({temperature:'',humidity:''});
- const [msg,setMsg]=useState(''),[result,setResult]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[health,setHealth]=useState(null);
- // Muat parameter tersimpan untuk node terpilih
- useEffect(()=>{const c=configs[target];setParams(c?{...blankParams(),...Object.fromEntries(Object.keys(blankParams()).map(k=>[k,c[k]]))}:blankParams());setMsg('')},[target,configs[target]?.updatedAt]);
- useEffect(()=>{fetch(`${API_URL}/api/fwi/health`).then(r=>r.json()).then(setHealth).catch(()=>setHealth({status:'unavailable'}))},[]);
- const set=(k,v)=>setParams(p=>({...p,[k]:v}));
- const numeric=o=>Object.fromEntries(Object.entries(o).map(([k,v])=>[k,Number(v)]));
- const filled=Object.values(params).every(v=>v!==''&&v!=null);
- async function save(){setMsg('');try{const r=await fetch(`${API_URL}/api/fwi/config/${target}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(numeric(params))});const d=await r.json();if(!r.ok)throw new Error(d.error||'Gagal menyimpan');setMsg(`Tersimpan untuk ${target}. FWI dihitung otomatis setiap telemetri DHT22 berikutnya.`)}catch(e){setMsg(`Gagal: ${e.message}`)}}
- async function calculate(e){e.preventDefault();setLoading(true);setError('');setResult(null);
-  const t=manual.temperature!==''?Number(manual.temperature):node?.temperature, h=manual.humidity!==''?Number(manual.humidity):node?.humidity;
-  try{if(!Number.isFinite(t)||!Number.isFinite(h))throw new Error('Suhu/RH belum ada: tunggu telemetri node atau isi manual.');const r=await fetch(`${API_URL}/api/fwi/predict`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({temperature:t,humidity:h,...numeric(params)})});const d=await r.json();if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:d.error||'Perhitungan gagal');setResult(d)}catch(err){setError(err.message)}finally{setLoading(false)}}
- const input='w-full rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm text-white';
- return <div className="space-y-5">
-  <section className="panel p-5"><div className="mb-2 flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><Calculator size={20} className="text-emerald-300"/><h2 className="text-lg font-bold">Fire Weather Index per node</h2></div><span className={`pill text-[10px] ${health?.model_loaded?'bg-emerald-500/15 text-emerald-200':'bg-red-500/15 text-red-200'}`}>Layanan FWI: {health==null?'memeriksa...':health.model_loaded?'siap':'tidak tersedia'}</span></div>
-   <p className="mb-5 text-sm muted">Suhu dan RH diambil dari DHT22 node. Parameter di bawah tidak diukur sensor, jadi wajib diisi operator dari data cuaca setempat (BMKG/AWS). Sebelum diisi, FWI node tidak dihitung.</p>
-   <form onSubmit={calculate}>
-    <label className="mb-5 block text-xs muted">Node: <select value={target} onChange={e=>setTarget(e.target.value)} className="ml-2 rounded-lg border border-white/10 bg-[#10251b] px-2 py-2 text-white">{NODE_IDS.map(id=><option key={id}>{id}</option>)}</select>
-     <span className="ml-3">DHT22 terakhir: {node?.temperature!=null?`${node.temperature} °C · ${node.humidity} %`:'belum ada data'}{configs[target]?` · parameter disimpan ${new Date(configs[target].updatedAt).toLocaleString('id-ID')}`:' · parameter belum disimpan'}</span></label>
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{FWI_FIELDS.map(([k,label,unit,min,max,step])=><label key={k} className="block text-xs"><span className="mb-1 block muted">{label}{unit?` (${unit})`:''}</span><input required type="number" min={min} max={max} step={step} value={params[k]} onChange={e=>set(k,e.target.value)} className={input}/></label>)}
-     <label className="block text-xs"><span className="mb-1 block muted">Bulan pengamatan</span><select value={params.month} onChange={e=>set('month',Number(e.target.value))} className={input+' bg-[#10251b]'}>{MONTHS.map((m,i)=><option key={i+1} value={i+1}>{m}</option>)}</select></label></div>
-    <div className="mt-5 flex flex-wrap items-center gap-2"><button type="button" disabled={!filled} onClick={save} className="rounded-lg border border-emerald-500/40 px-3 py-2 text-xs text-emerald-200 disabled:opacity-40">Simpan parameter {target}</button></div>{msg&&<p className="mt-3 text-xs text-emerald-200">{msg}</p>}
-    <div className="mb-3 mt-6 smallcaps">Uji hitung (opsional, tidak memengaruhi dashboard)</div>
-    <div className="grid gap-4 sm:grid-cols-2"><label className="block text-xs"><span className="mb-1 block muted">Suhu (°C) — kosong = pakai DHT22</span><input type="number" step="0.1" min="-40" max="60" value={manual.temperature} onChange={e=>setManual(m=>({...m,temperature:e.target.value}))} className={input}/></label><label className="block text-xs"><span className="mb-1 block muted">RH (%) — kosong = pakai DHT22</span><input type="number" step="0.1" min="0" max="100" value={manual.humidity} onChange={e=>setManual(m=>({...m,humidity:e.target.value}))} className={input}/></label></div>
-    <button disabled={loading||!filled} className="mt-4 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-bold text-[#062013] disabled:opacity-50">{loading?'Menghitung...':'Hitung FWI'}</button>
-   </form>{error&&<div className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{error}</div>}</section>
-  {result&&<section className="panel p-5"><div className="smallcaps">Hasil uji hitung · sumber: {result.source}</div><div className="mt-3 grid gap-4 md:grid-cols-[1fr_2fr]"><div className="rounded-xl p-5" style={{background:(fwiColor[result.category]||'#4ade80')+'18',border:`1px solid ${fwiColor[result.category]||'#4ade80'}55`}}><div className="text-xs muted">Fire Weather Index</div><div className="my-2 text-5xl font-black" style={{color:fwiColor[result.category]}}>{Number(result.fwi).toFixed(2)}</div><div className="font-bold" style={{color:fwiColor[result.category]}}>{result.category}</div></div><div><div className="mb-3 font-semibold">Komponen perhitungan</div><div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{Object.entries(result.components||{}).map(([k,v])=><div key={k} className="rounded-lg bg-black/20 p-3"><div className="text-xs muted">{k}</div><div className="mt-1 text-xl font-bold">{Number(v).toFixed(2)}</div></div>)}</div></div></div></section>}
-  <section className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-4 text-xs muted"><b className="text-amber-200">Catatan satuan:</b> kecepatan angin dalam km/jam, curah hujan dalam mm/24 jam. FFMC/DMC/DC sebelumnya adalah nilai kode hari sebelumnya untuk lokasi yang sama.</section>
- </div>;
+ const [form,setForm]=useState(DEFAULTS),[live,setLive]=useState(true);
+ const [result,setResult]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[msg,setMsg]=useState('');
+ const cfg=configs[target];
+ // isi parameter dari konfigurasi tersimpan saat node dipilih / disimpan ulang
+ useEffect(()=>{setForm(f=>({...f,...fromCfg(cfg)}));setMsg('')},[target,cfg?.updatedAt]);
+ const set=(k,v)=>setForm(p=>({...p,[k]:v}));
+ const dht=live?{temperature:node?.temperature??'',humidity:node?.humidity??''}:{temperature:form.temperature,humidity:form.humidity};
+ const satFilled=SAT_FIELDS.filter(([k])=>form[k]!=='').length;
+ const paramsOk=PARAM_KEYS.every(k=>form[k]!==''&&form[k]!=null);
+ // hasil hitungan langsung tampil di digital twin (tanpa menunggu telemetri berikutnya)
+ const twinNodes=result?.xgb?nodes.map(n=>n.nodeId===target?{...n,hotspot:result.xgb.label,fwi:result.fwi,fwiCategory:result.category}:n):nodes;
+
+ async function simulate(e){e.preventDefault();setLoading(true);setError('');
+  try{if(live&&node?.temperature==null)throw new Error('Belum ada data DHT22 dari node. Matikan "Pakai DHT22 langsung" untuk mengisi manual.');
+   if(satFilled>0&&satFilled<3)throw new Error('NDVI, NDMI dan piksel kering harus diisi semua, atau kosongkan semua untuk memakai citra terbaru.');
+   const body=Object.fromEntries(Object.entries({...form,...dht}).filter(([,v])=>v!==''));
+   const r=await fetch(`${API_URL}/api/fwi/predict`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(numeric(body))});const d=await r.json();
+   if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:d.error||'Perhitungan gagal');setResult({...d,at:new Date().toISOString(),live});
+   // kondisi nyata: hasil dikirim ke alat lewat jalur perintah yang sama (backend, MQTT, gateway, LoRa)
+   // hanya menyalakan; mematikan alarm nyata lewat tombol Reset node, bukan hasil skenario
+   if(HIGH.includes(d.xgb?.label))onCmd(target,'fire')}catch(err){setError(err.message)}finally{setLoading(false)}}
+ async function save(){setMsg('');try{const r=await fetch(`${API_URL}/api/fwi/config/${target}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(numeric(Object.fromEntries(PARAM_KEYS.map(k=>[k,form[k]]))))});const d=await r.json();if(!r.ok)throw new Error(d.error||'Gagal menyimpan');setMsg(`Tersimpan. FWI ${target} dihitung otomatis dari setiap telemetri DHT22.`)}catch(e){setMsg(`Gagal menyimpan. ${e.message}.`)}}
+ function reset(){setForm({...DEFAULTS,...fromCfg(cfg)});setResult(null);setError('');onCmd(target,'reset')}
+
+ return <div className="grid gap-4 lg:grid-cols-[320px_minmax(0,1fr)] 2xl:grid-cols-[340px_minmax(0,1fr)_400px]">
+  {/* KIRI: isi sensor */}
+  <form onSubmit={simulate} className="panel order-2 flex flex-col gap-5 self-start p-4 lg:order-1 lg:row-span-2 2xl:row-span-1" aria-labelledby="h-input">
+   <div className="flex flex-wrap items-center justify-between gap-2"><h2 id="h-input" className="text-lg font-semibold">Input sensor</h2>
+    {NODE_IDS.length>1&&<select aria-label="Node" value={target} onChange={e=>setTarget(e.target.value)} className="input w-auto">{NODE_IDS.map(id=><option key={id}>{id}</option>)}</select>}</div>
+
+   <fieldset className="space-y-3"><legend className="mb-2 flex w-full items-center justify-between text-sm font-semibold">DHT22 · {target}<span className="text-xs font-normal text-muted">{node?.timestamp?fmtAgo(node.timestamp,now):'belum ada data'}</span></legend>
+    <label className="flex min-h-11 items-center gap-2 text-sm"><input type="checkbox" checked={live} onChange={e=>setLive(e.target.checked)} className="h-4 w-4 accent-[var(--accent)]"/>Pakai DHT22 langsung dari node</label>
+    <div className="grid grid-cols-2 gap-3">{DHT_FIELDS.map(([k,label,unit,min,max,step])=><Field key={k} {...{k,label,unit,min,max,step}} required={!live} disabled={live} value={dht[k]} onChange={set}/>)}</div>
+    {!live&&<p className="text-xs text-muted">Nilai DHT22 diisi manual (simulasi).</p>}
+   </fieldset>
+
+   <fieldset className="space-y-3 rounded-lg border border-dashed border-control p-3"><legend className="px-1 text-sm font-semibold">Sensor simulasi <Chip>Simulasi</Chip></legend>
+    <div className="grid grid-cols-2 gap-3">{SIM_FIELDS.map(([k,label,unit,min,max,step])=><Field key={k} {...{k,label,unit,min,max,step}} value={form[k]} onChange={set}/>)}<MonthSelect value={form.month} onChange={set}/></div>
+    <WaterControl water={water} setWater={setWater}/>
+    <p className="text-xs text-muted">Nilai ini simulasi, bukan hasil pengukuran sensor. FFMC/DMC/DC kemarin diperbarui otomatis tiap hari setelah disimpan.</p>
+    {cfg&&Number(cfg.ffmc_sebelumnya)<30&&<p className="rounded-md bg-surface-2 p-2 text-xs" style={{color:COLOR.warn}}>FFMC tersimpan {cfg.ffmc_sebelumnya}: bahan bakar dianggap basah total, FWI mendekati 0. Pakai 85, 6 dan 15 bila belum punya data.</p>}
+   </fieldset>
+
+   <details className="rounded-lg border border-line p-3"><summary className="min-h-6 text-sm font-semibold">Citra satelit (opsional)</summary>
+    <p className="mt-2 text-xs text-muted">Kosongkan untuk memakai citra Sentinel-2 terbaru.</p>
+    <div className="mt-3 grid grid-cols-3 gap-2">{SAT_FIELDS.map(([k,label,unit,min,max,step])=><Field key={k} {...{k,label,unit,min,max,step}} required={false} placeholder="otomatis" value={form[k]} onChange={set}/>)}</div>
+   </details>
+
+   <div className="flex flex-col gap-2">
+    <button disabled={loading} className="btn btn-primary w-full">{loading?'Menghitung ...':'Hitung FWI dan klasifikasi'}</button>
+    <div className="grid grid-cols-2 gap-2"><button type="button" disabled={!paramsOk} onClick={save} className="btn">Simpan parameter</button><button type="button" onClick={reset} className="btn btn-danger">Reset node</button></div>
+    <p className="text-xs text-muted">Kelas Tinggi atau lebih mengirim perintah fire ke {target} (LED kebakaran dan selenoid menyala, dengan konfirmasi).</p>
+    {error&&<p role="alert" className="rounded-md border-l-4 bg-surface-2 p-2 text-sm" style={{borderColor:COLOR.danger}}>{error}</p>}
+    {msg&&<p className="text-sm" aria-live="polite">{msg}</p>}
+   </div>
+  </form>
+
+  {/* TENGAH: digital twin + heatmap */}
+  <div className="order-1 flex min-w-0 flex-col gap-4 lg:order-2">
+   <section className="panel flex flex-col overflow-hidden" aria-labelledby="h-twin">
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
+     <div className="flex flex-wrap items-center gap-2"><h2 id="h-twin" className="text-lg font-semibold">Digital twin</h2>
+      {result?.xgb&&<><Chip>Hasil hitungan {fmtTime(result.at)}</Chip><button type="button" className="text-xs font-medium text-accent underline" onClick={()=>setResult(null)}>Kembali ke data langsung</button></>}</div>
+     <div className="flex flex-wrap items-center gap-2 text-sm"><span className="text-muted">Status kebakaran</span><FireChip state={node?.fireState} unknown={node?.timestamp&&unknownOf(node,now)}/></div>
+    </div>
+    <ForestScene nodes={twinNodes} water={water}/>
+    <div className="grid gap-3 border-t border-line px-4 py-3 text-sm sm:grid-cols-3">
+     <Stat label="Suhu · RH (DHT22)" value={node?.sensorValid===false?'Sensor gagal dibaca':`${fmtTemp(node?.temperature)} · ${fmtPct(node?.humidity)}`}/>
+     <Stat label="Sprinkler" value={node?.ledSprinkler?'Menyiram':'Siaga'} color={node?.ledSprinkler?COLOR.info:undefined}/>
+     <Stat label="Sinyal LoRa" value={node?.rssi!=null?`${node.rssi} dBm · hop ${node.hop??'-'}`:'-'}/>
+    </div>
+    <p className="px-4 pb-3 text-xs text-muted" aria-live="polite">{cmdStatus[target]?`Perintah ${cmdStatus[target].cmd}: ${cmdStatus[target].status}. `:''}{node?.arahan}</p>
+   </section>
+   <section className="panel overflow-hidden" aria-labelledby="h-peta">
+    <div className="border-b border-line px-4 py-3"><h2 id="h-peta" className="text-lg font-semibold">Heatmap hotspot</h2><p className="text-xs text-muted">Klasifikasi XGBoost di area uji. Peta dimuat ulang hanya saat kelas risiko berubah.</p></div>
+    {/* versi = kelas risiko saja: telemetri biasa tidak memuat ulang peta */}
+    <HeatmapFrame version={nodes.map(n=>n.hotspot).join()}/>
+    <MapLegend/>
+   </section>
+  </div>
+
+  {/* KANAN: hasil FWI + XGBoost + riwayat kejadian */}
+  <div className="order-3 flex min-w-0 flex-col gap-4 lg:col-start-2 2xl:col-start-3 2xl:row-start-1">
+   <Results result={result} node={node} now={now} health={health} water={water}/>
+   <section className="panel p-4" aria-labelledby="h-riwayat">
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2"><h2 id="h-riwayat" className="text-lg font-semibold">Riwayat kejadian</h2><NotifButton perm={notifPerm} setPerm={setNotifPerm}/></div>
+    <EventList events={events} state={eventsState} onRetry={onRetryEvents}/>
+   </section>
+  </div>
+ </div>
 }
 
-function Metric({icon:Icon,label,value,color,sub}){return <div className="panel p-4"><div className="mb-3 flex items-center justify-between"><span className="text-[11px] muted">{label}</span><Icon size={17} style={{color}}/></div><div className="metric" style={{color}}>{value}</div><div className="mt-1 text-[10px] muted">{sub}</div></div>}
-function NodeCard({node,onClick}){
- const bad=node.sensorValid===false,none=!node.timestamp;
- return <button onClick={onClick} className="panel p-4 text-left transition hover:border-emerald-500/40">
-  <div className="mb-4 flex items-center justify-between"><div><div className="smallcaps">Sensor station · FISIK</div><div className="font-bold">{node.nodeId}</div></div><div className="flex gap-1.5"><span className="pill" style={{background:fc(node.fireState)+'20',color:fc(node.fireState)}}>{node.fireState||'—'}</span><span className="pill" style={{background:rc(node.hotspot)+'20',color:rc(node.hotspot)}}>Risiko {node.hotspot||'—'}</span></div></div>
-  <div className="grid grid-cols-4 gap-2"><div><div className="text-[10px] muted">Suhu</div><div className="text-xl font-bold">{bad||node.temperature==null?'—':node.temperature}<small className="ml-1 text-xs muted">°C</small></div></div><div><div className="text-[10px] muted">Kelembapan</div><div className="text-xl font-bold">{bad||node.humidity==null?'—':node.humidity}<small className="ml-1 text-xs muted">%</small></div></div><div><div className="text-[10px] muted">LoRa</div><div className={`mt-1 text-sm font-bold ${node.loraConnected?'text-emerald-300':'text-red-300'}`}>{node.loraConnected?'ONLINE':'OFFLINE'}</div></div><div><div className="text-[10px] muted">FWI</div><div className="mt-1 text-sm font-bold text-amber-200">{Number.isFinite(node.fwi)?node.fwi.toFixed(2):'—'}</div><div className="text-[9px] muted">{node.fwiCategory||node.fwiError||'menunggu data'}</div></div></div>
-  {none&&<div className="mt-2 text-[10px] muted">Belum ada telemetri — pastikan gateway dan node menyala</div>}
-  {bad&&<div className="mt-2 text-[10px] text-amber-300">Sensor gagal dibaca — menampilkan status kebakaran saja</div>}
-  {!none&&!node.loraConnected&&<div className="mt-2 text-[10px] text-red-300">OFFLINE — status lapangan tidak diketahui</div>}
-  <div className="mt-3 text-[10px] muted">RSSI {node.rssi??'-'} dBm · SNR {node.snr??'-'} · {node.hop!=null?`${node.hop} hop`:'- hop'}{node.via&&node.via!==node.nodeId?` via ${node.via}`:''}</div>
-  <div className="mt-3 flex justify-between border-t border-white/5 pt-3 text-[10px] muted"><span>Update {fmt(node.timestamp)}</span><span className="text-emerald-300">Lihat detail →</span></div>
- </button>}
-function EventRow({e}){return <div className="flex items-start gap-3 rounded-lg bg-black/15 p-3"><span className="mt-1 h-2 w-2 shrink-0 rounded-full" style={{background:e.type==='danger'?'#ff4e4e':e.type==='warning'?'#f39b45':e.type==='pump'?'#57b8dc':'#48d597'}}/><div className="min-w-0 flex-1"><div className="text-xs">{e.message}</div><div className="mt-1 text-[10px] muted">{fmt(e.time)}</div></div></div>}
-function FlowRow({label,state}){return <div className="flex items-center justify-between border-b border-white/5 py-2.5"><span className="text-xs">{label}</span><span className={`flex items-center gap-1.5 text-[10px] font-bold ${state?'text-emerald-300':'text-red-300'}`}><i className={`h-1.5 w-1.5 rounded-full ${state?'bg-emerald-400':'bg-red-400'}`}/>{state?'CONNECTED':'DISCONNECTED'}</span></div>}
-function Detail({label,value}){return <div className="panel p-3"><div className="smallcaps">{label}</div><div className="mt-1 text-lg font-bold">{value}</div></div>}
+function Results({result,node,now,health,water}){
+ // tanpa hitungan manual: tampilkan hasil langsung dari telemetri node
+ const sim=!!result;
+ const fwi=sim?result.fwi:node?.fwi, cat=sim?result.category:node?.fwiCategory, comps=sim?result.components:node?.fwiComponents;
+ const cls=sim?result.xgb?.label:node?.hotspot, conf=sim?result.xgb?.confidence:node?.confidence, proba=sim?result.xgb?.proba:null;
+ return <section className={`panel p-4 ${sim&&!result.live?'panel-sim':''}`} aria-labelledby="h-hasil">
+  <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h2 id="h-hasil" className="text-lg font-semibold">Hasil FWI dan XGBoost</h2>
+   {sim?<Chip>Hitungan {fmtTime(result.at)}{result.live?'':' · simulasi'}</Chip>:<Chip>Langsung dari {node?.nodeId} · {fmtAgo(node?.timestamp,now)}</Chip>}</div>
+  {health&&!health.xgb_loaded&&<p className="mb-3 text-xs" style={{color:COLOR.warn}}>Model XGBoost tidak tersedia di layanan FWI.</p>}
+  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 2xl:grid-cols-1">
+   <div className="rounded-lg bg-surface-2 p-3">
+    <div className="text-xs font-medium text-muted">Fire Weather Index</div>
+    <div className="num mt-1 flex flex-wrap items-baseline gap-3"><span className="text-[32px] font-bold leading-10" style={{color:riskOf(cat)?.color}}>{fmtNum(fwi,2)}</span><RiskValue k={cat}/></div>
+    {comps&&<div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted">{Object.entries(comps).map(([k,v])=><span key={k} className="num">{k.toUpperCase()} <b className="text-ink">{fmtNum(v)}</b></span>)}</div>}
+    {!sim&&!Number.isFinite(fwi)&&<p className="mt-1 text-xs text-muted">{node?.fwiError||'Belum dihitung. Simpan parameter di kolom kiri.'}</p>}
+   </div>
+   <div className="rounded-lg bg-surface-2 p-3">
+    <div className="text-xs font-medium text-muted">Klasifikasi hotspot XGBoost</div>
+    <div className="mt-1 text-2xl font-semibold"><RiskValue k={cls} size={20}/></div>
+    <div className="text-xs text-muted">{conf!=null?`keyakinan ${Math.round(conf*100)}%`:'-'}{sim&&result.xgb?`, citra ${result.xgb.satellite_date==='manual'?'diisi manual':result.xgb.satellite_date}`:''}</div>
+    {proba&&<div className="mt-2 space-y-1.5">{RISK.map(r=><div key={r.key} className="text-xs"><div className="flex justify-between"><span>{r.label}</span><span className="num">{Math.round((proba[r.key]||0)*100)}%</span></div><div className="mt-0.5 h-1.5 rounded bg-line"><div className="h-1.5 rounded" style={{width:`${(proba[r.key]||0)*100}%`,background:r.color}}/></div></div>)}</div>}
+    {sim&&!result.xgb&&<p className="mt-1 text-xs" style={{color:COLOR.warn}}>{result.xgb_error||'XGBoost tidak tersedia'}</p>}
+   </div>
+  </div>
+  {sim&&result.xgb&&<p className="mt-3 text-xs text-muted">{HIGH.includes(cls)?(water!=null&&water<=0?'Alarm dikirim, tetapi air habis: sprinkler tidak bisa menyemprot. Kerahkan petugas.':'Perintah fire dikirim ke alat (Tinggi atau lebih).'):'Di bawah Tinggi: alat tidak dialarmkan.'}</p>}
+ </section>}
+
+const FIRE_TITLE={INDIKASI:'Indikasi api di',TERKONFIRMASI:'Kebakaran terkonfirmasi di',PEMADAMAN:'Pemadaman berjalan di',PEMULIHAN:'Pemulihan pascakejadian di'};
+function FireBanner({node,unknown}){const c=FIRE[node.fireState];
+ return <section role="alert" className="mb-4 rounded-xl border-l-4 bg-surface p-4" style={{borderColor:c,boxShadow:'var(--shadow-alert)'}}>
+  <h2 className="flex items-center gap-2 text-lg font-semibold" style={{color:c}}><Flame size={20} aria-hidden="true"/>{FIRE_TITLE[node.fireState]} {node.nodeId}</h2>
+  <p className="mt-1 text-sm">{node.arahan}</p>
+  {unknown&&<p className="mt-1 text-xs text-muted">Data terakhir. Node tidak melapor, status lapangan tidak diketahui.</p>}
+ </section>}
+function RiskBanner({risk}){const r=riskOf(risk);
+ return <section role="status" className="mb-4 rounded-xl border border-l-4 border-line bg-surface p-4" style={{borderLeftColor:r.color}}>
+  <h2 className="flex items-center gap-2 text-base font-semibold" style={{color:r.color}}><AlertTriangle size={18} aria-hidden="true"/>Risiko kebakaran {r.label.toLowerCase()}</h2>
+  <p className="mt-1 text-sm">Siagakan perangkat dan tingkatkan patroli. Sprinkler tetap siaga.</p>
+ </section>}
+
+function EventList({events,state,onRetry}){
+ if(state==='loading'&&events.length===0)return <div role="status"><span className="sr-only">Memuat riwayat kejadian ...</span>{[0,1,2].map(i=><div key={i} className="mb-2 h-10 rounded bg-surface-2"/>)}</div>;
+ if(state==='error'&&events.length===0)return <ErrorState msg="Riwayat gagal dimuat. Periksa koneksi backend." onRetry={onRetry}/>;
+ if(events.length===0)return <p className="py-6 text-center text-sm text-muted">Belum ada kejadian tercatat.</p>;
+ return <ul className="max-h-[520px] divide-y divide-[var(--border)] overflow-auto">{events.slice(0,40).map((e,i)=><li key={i} className="flex items-start gap-3 py-2">
+  <span className="mt-0.5 shrink-0">{e.type==='danger'?<Flame size={16} style={{color:COLOR.danger}} aria-label="Bahaya"/>:e.type==='warning'?<AlertTriangle size={16} style={{color:COLOR.warn}} aria-label="Peringatan"/>:e.type==='pump'?<Droplets size={16} style={{color:COLOR.info}} aria-label="Sprinkler"/>:<span className="mt-1.5 block h-2 w-2 rounded-full bg-[var(--border-strong)]" aria-hidden="true"/>}</span>
+  <div className="min-w-0 flex-1 text-sm">{e.message}</div><span className="shrink-0 text-xs text-subtle">{fmtTime(e.time)}</span></li>)}</ul>}
+
+/* ===== Komponen kecil ===== */
+function Wordmark(){return <div className="flex items-center gap-2"><span className="grid h-6 w-6 shrink-0 place-items-center rounded border border-dashed border-line-strong" title="[LOGO] menunggu logo resmi"><span className="sr-only">[LOGO]</span></span><span className="font-bold">RIMBAWASPADA</span></div>}
+const SYS_ROWS=[['mqtt','MQTT','Terhubung','Terputus'],['gateway','Gateway','Terhubung','Terputus'],['fwi','Layanan FWI','Berjalan','Tidak menjawab']];
+const sysColor=v=>v==null?COLOR.unknown:v.ok?COLOR.ok:COLOR.danger;
+const sysText=(v,ok,bad)=>v==null?'Tidak diketahui':v.ok?ok:bad;
+function SystemStatus({sys}){return <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs" aria-label="Status sistem">{SYS_ROWS.map(([k,name,ok,bad])=><li key={k} className="flex items-center gap-1.5" title={sys[k]?`Dicek ${fmtTime(sys[k].at)}`:'Belum ada data'}><i className="h-2 w-2 shrink-0 rounded-full" style={{background:sysColor(sys[k])}} aria-hidden="true"/><span className="text-muted">{name}</span><span>{sysText(sys[k],ok,bad)}</span></li>)}</ul>}
+function RiskIcon({k,size=16}){const r=riskOf(k);if(!r)return null;const tri=r.shape.startsWith('triangle');
+ return <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" className="shrink-0">{r.shape==='circle'?<circle cx="8" cy="8" r="6.5" fill={r.color}/>:tri?<path d="M8 1 15.5 14.5H.5z" fill={r.color}/>:<path d="M8 .5 15.5 8 8 15.5.5 8z" fill={r.color}/>}
+  {r.shape.endsWith('alert')&&<path d={tri?'M8 5.5v4.5M8 12v.5':'M8 4.5v4.5M8 11v.5'} stroke="var(--surface)" strokeWidth="1.8" strokeLinecap="round"/>}</svg>}
+function RiskValue({k,size=16}){const r=riskOf(k);return r?<span className="inline-flex items-center gap-2 font-semibold" style={{color:r.color}}><RiskIcon k={k} size={size}/>{r.label}</span>:<span className="text-subtle">-</span>}
+function FireChip({state,unknown}){
+ if(unknown)return <span className="inline-flex items-center rounded-full border border-dashed border-line-strong px-2.5 py-0.5 text-xs text-subtle">{state?`Tidak diketahui (terakhir ${state})`:'Tidak diketahui'}</span>;
+ if(!state)return <span className="text-xs text-subtle">Belum ada data</span>;
+ const c=FIRE[state]||COLOR.muted;
+ return <span className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold" style={{color:c,background:state==='NORMAL'?'var(--surface-2)':c+'1A'}}>{state!=='NORMAL'&&state!=='PEMULIHAN'&&<Flame size={14} aria-hidden="true"/>}{state}{(state==='PEMADAMAN'||state==='PEMULIHAN')&&<Droplets size={14} style={{color:COLOR.info}} aria-hidden="true"/>}</span>}
+/* Peta baru dimuat di belakang peta lama, lalu ditampilkan perlahan setelah siap: tanpa kedip / layar kosong */
+const SETTLE_MS=700,FADE_MS=500;
+function HeatmapFrame({version}){
+ const [frames,setFrames]=useState([{v:version,ready:false}]);
+ useEffect(()=>{setFrames(f=>f.some(x=>x.v===version)?f:[...f.filter(x=>x.ready).slice(-1),{v:version,ready:false}])},[version]);
+ // tunggu ubin satelit di dalam peta selesai digambar, tampilkan, lalu buang peta lama setelah transisi
+ const onReady=v=>setTimeout(()=>{setFrames(f=>f.map(x=>x.v===v?{...x,ready:true}:x));
+  setTimeout(()=>setFrames(f=>{const i=f.findIndex(x=>x.v===v);return i<0?f:f.slice(i)}),FADE_MS+100)},SETTLE_MS);
+ return <div className="relative h-[380px] w-full bg-surface-2">{frames.map(fr=><iframe key={fr.v} src={`${API_URL}/api/heatmap?v=${encodeURIComponent(fr.v)}`}
+  onLoad={()=>!fr.ready&&onReady(fr.v)} title="Heatmap klasifikasi hotspot" width="100%" height="380" aria-hidden={!fr.ready} tabIndex={fr.ready?undefined:-1}
+  className="absolute inset-0 h-full w-full border-0 transition-opacity ease-out" style={{opacity:fr.ready?1:0,transitionDuration:`${FADE_MS}ms`}}/>)}
+  {!frames.some(f=>f.ready)&&<p role="status" className="absolute inset-0 grid place-items-center text-sm text-muted">Memuat peta ...</p>}
+ </div>}
+const MEANING={RENDAH:'aman',SEDANG:'waspada',TINGGI:'siaga, alarm LED','SANGAT TINGGI':'awas, alarm LED'};
+function MapLegend(){return <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-line px-4 py-3 text-xs" aria-label="Legenda heatmap">
+ {RISK.map(r=><span key={r.key} className="flex items-center gap-1.5"><RiskValue k={r.key} size={14}/><span className="text-muted">{MEANING[r.key]}</span></span>)}
+ <span className="flex items-center gap-1.5"><i className="h-3 w-4 border-2 border-[red]" aria-hidden="true"/><span className="text-muted">Area pengujian (ROI GEE)</span></span></div>}
+const Chip=({children})=><span className="rounded-full bg-surface-2 px-2 py-0.5 text-xs font-normal text-muted">{children}</span>;
+const Stat=({label,value,color})=><div><div className="text-xs text-muted">{label}</div><div className="num font-semibold" style={{color}}>{value}</div></div>;
+function Toast({t,onClose}){const c={danger:COLOR.danger,pump:COLOR.info}[t.type]||COLOR.warn;
+ return <div className="rounded-xl border border-l-4 border-line bg-surface p-3 text-sm" style={{borderLeftColor:c,boxShadow:'var(--shadow-alert)'}}>
+  <div className="flex items-start justify-between gap-2"><b style={{color:c}}>{t.type==='danger'?'Bahaya':t.type==='pump'?'Pemadaman':'Peringatan'}</b><button onClick={onClose} className="-m-2 grid h-9 w-9 shrink-0 place-items-center rounded text-muted hover:text-ink" aria-label="Tutup notifikasi"><X size={16} aria-hidden="true"/></button></div>
+  <p className="mt-1">{t.message}</p></div>}
+function NotifButton({perm,setPerm}){if(perm==='unsupported')return null;
+ return <button onClick={()=>Notification.requestPermission().then(setPerm)} disabled={perm!=='default'} className="btn">{perm==='granted'?'Notifikasi browser aktif':perm==='denied'?'Notifikasi browser diblokir':'Aktifkan notifikasi browser'}</button>}
+function ErrorState({msg,onRetry}){return <div className="flex flex-wrap items-center gap-3 py-4 text-sm"><RefreshCw size={16} aria-hidden="true" style={{color:COLOR.danger}}/><span>{msg}</span><button className="btn" onClick={onRetry}>Coba lagi</button></div>}
+function WaterControl({water,setWater}){const id=useId();
+ return <div><label htmlFor={id} className="mb-1 flex items-center gap-2 text-sm font-medium"><Droplets size={16} aria-hidden="true" style={{color:COLOR.info}}/>Air tadah hujan</label>
+  <div className="flex items-center gap-3"><input id={id} type="range" min="0" max="100" step="1" value={water??100} onChange={e=>setWater(Number(e.target.value))} className="h-11 w-full accent-[var(--info)]"/><output htmlFor={id} className="num w-12 text-right font-semibold">{water==null?'-':`${water}%`}</output></div>
+  <p className="text-xs text-muted">{water==null?'Belum diatur: alat belum punya sensor level air.':water<=0?'Air habis: sprinkler tidak bisa menyemprot.':water<=WATER_LOW?'Air hampir habis.':'Air tersedia.'}{water!=null&&<> <button type="button" className="underline" onClick={()=>setWater(null)}>Hapus</button></>}</p>
+ </div>}
+function Field({k,label,unit,min,max,step,value,onChange,required=true,placeholder,disabled}){const id=useId();
+ return <div><label htmlFor={id} className="mb-1 block text-xs font-medium text-muted">{label}{unit?` (${unit})`:''}</label><input id={id} required={required} disabled={disabled} type="number" min={min} max={max} step={step} placeholder={placeholder} value={value??''} onChange={e=>onChange(k,e.target.value)} className="input num"/></div>}
+function MonthSelect({value,onChange}){const id=useId();
+ return <div><label htmlFor={id} className="mb-1 block text-xs font-medium text-muted">Bulan</label><select id={id} value={value} onChange={e=>onChange('month',Number(e.target.value))} className="input">{MONTHS.map((m,i)=><option key={i+1} value={i+1}>{m}</option>)}</select></div>}
+
+/* ===== Log sensor: setiap paket telemetri dari telemetry.db backend ===== */
+function SensorLog({nodes,now}){
+ const [id,setId]=useState(NODE_IDS[0]),[rows,setRows]=useState(null),[err,setErr]=useState(false),[tries,setTries]=useState(0);
+ const ts=nodes.find(n=>n.nodeId===id)?.timestamp,sel=useId();
+ useEffect(()=>{fetch(`${API_URL}/api/telemetry/${id}?limit=200`).then(r=>r.ok?r.json():Promise.reject()).then(d=>{setRows(d);setErr(false)}).catch(()=>setErr(true))},[id,ts,tries]);
+ const v=(r,x,f)=>r.sensor_valid?f(x):'-';
+ return <section className="panel p-4 md:p-5" aria-labelledby="h-log">
+  <div className="mb-4 flex flex-wrap items-end justify-between gap-3"><div><h2 id="h-log" className="text-lg font-semibold">Log sensor DHT22</h2><p className="text-sm text-muted">Paket telemetri yang diterima backend (200 terakhir, terbaru di atas). Diperbarui otomatis.</p></div>
+   <div className="flex flex-wrap items-center gap-2"><label htmlFor={sel} className="text-sm text-muted">Node</label><select id={sel} value={id} onChange={e=>{setId(e.target.value);setRows(null)}} className="input w-auto">{NODE_IDS.map(x=><option key={x}>{x}</option>)}</select><a href={`${API_URL}/api/telemetry/${id}?format=csv&limit=5000`} className="btn">Unduh CSV</a></div></div>
+  {err&&!rows?<ErrorState msg="Log gagal dimuat. Periksa koneksi backend." onRetry={()=>setTries(t=>t+1)}/>
+   :rows===null?<div role="status"><span className="sr-only">Memuat log DHT22 ...</span>{[0,1,2,3,4].map(i=><div key={i} className="mb-1 h-9 rounded bg-surface-2"/>)}</div>
+   :rows.length===0?<p className="py-8 text-center text-sm text-muted">Belum ada data dari gateway.</p>
+   :<>{err&&<p className="mb-2 text-sm" style={{color:COLOR.warn}}>Pembaruan terakhir gagal. Menampilkan data sebelumnya.</p>}
+    <div className="max-h-[680px] overflow-auto rounded-lg border border-line"><table className="num w-full min-w-[760px] text-left text-sm"><thead className="sticky top-0 bg-surface-2 text-xs text-muted"><tr>{['Waktu','Node','Suhu','RH','Status sensor','RSSI','SNR','Hop','FWI','Klasifikasi'].map(h=><th key={h} className="px-3 py-2 font-medium">{h}</th>)}</tr></thead>
+    <tbody>{rows.map((r,i)=><tr key={i} className="border-t border-line hover:bg-surface-2"><td className="whitespace-nowrap px-3 py-2" style={{color:i===0&&isStale(r.received_at,now)?COLOR.warn:undefined}}>{fmtDateTime(r.received_at)}</td><td className="px-3">{r.node_id||id}</td><td className="px-3 font-semibold">{v(r,r.temperature,fmtTemp)}</td><td className="px-3 font-semibold">{v(r,r.humidity,fmtPct)}</td><td className="px-3" style={{color:r.sensor_valid?undefined:COLOR.warn}}>{r.sensor_valid?'Valid':'Gagal dibaca'}</td><td className="px-3">{r.rssi!=null?`${r.rssi} dBm`:'-'}</td><td className="px-3">{r.snr!=null?`${fmtNum(r.snr)} dB`:'-'}</td><td className="px-3">{r.hop??'-'}</td><td className="px-3" title={r.fwi_error||''}>{r.fwi!=null?fmtNum(r.fwi,2):'-'}</td><td className="whitespace-nowrap px-3"><RiskValue k={r.hotspot} size={12}/>{r.hotspot_source&&<span className="text-muted"> · {r.hotspot_source}</span>}</td></tr>)}</tbody></table></div></>}
+ </section>}
+
 export default App;

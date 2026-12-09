@@ -1,0 +1,35 @@
+{
+  "features": [
+    "temperature",
+    "humidity",
+    "wind_speed",
+    "rainfall",
+    "ffmc_sebelumnya",
+    "dmc_sebelumnya",
+    "dc_sebelumnya",
+    "month",
+    "ndvi_mean",
+    "ndmi_mean",
+    "ndmi_dry_pct"
+  ],
+  "classes": [
+    "RENDAH",
+    "SEDANG",
+    "TINGGI",
+    "SANGAT TINGGI"
+  ],
+  "trained_on": "training_merged.csv",
+  "synthetic": true,
+  "params": {
+    "max_depth": 2,
+    "eta": 0.05,
+    "min_child_weight": 30,
+    "gamma": 1,
+    "lambda": 20,
+    "subsample": 0.7
+  },
+  "rounds": 1999,
+  "train_accuracy": 0.9598,
+  "cv_accuracy": 0.8448,
+  "test_accuracy": 0.9226
+}
