@@ -1,0 +1,1 @@
+Backend Express + Socket.IO + MQTT subscriber. Backend menerima payload dari broker MQTT dan meneruskannya ke browser. Setel MQTT_URL dan MQTT_TOPIC di .env. Endpoint pemeriksaan: GET /health dan GET /api/status.

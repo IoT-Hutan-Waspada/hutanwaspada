@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+cloudpickle
+pydantic
+# Paket ini menyediakan fungsi cffdrs.fwi yang dipakai oleh fwi_model.pkl
+git+https://github.com/cffdrs/cffdrs_py.git
