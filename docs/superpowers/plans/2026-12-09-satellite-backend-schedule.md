@@ -105,7 +105,7 @@ Expected: PASS (16 lama + 6 baru)
 
 - [ ] **Step 5: Uji nyata**
 
-Run: `EE_PROJECT=deteksi-hotspot ml/.venv/Scripts/python ml/satellite/s2_indices.py --incremental`
+Run: `EE_PROJECT=<id project> ml/.venv/Scripts/python ml/satellite/s2_indices.py --incremental`
 Expected: `"<n> baris baru, total <m> baris"`, m ≥ 39; baris sebelum 2026-11-29 identik dengan sebelumnya (`git diff ml/data/s2_indices.csv` hanya menyentuh tanggal ≥ 2026-11-29).
 
 - [ ] **Step 6: Commit**
@@ -177,7 +177,7 @@ Expected: FAIL (modul `../src/satellite.js` tidak ada)
 
 - [ ] **Step 4: Sambungkan konfigurasi dan server**
 
-`config.js`: `eeProject: process.env.EE_PROJECT || ''`, `satellitePython: path.resolve(<folder backend>, process.env.SATELLITE_PYTHON || '../ml/.venv/Scripts/python.exe')`. `server.js`: setelah listen, `startSatelliteSchedule({ project: config.eeProject, python: config.satellitePython, script: <repo>/ml/satellite/s2_indices.py, cwd: <repo> })`. Tambah `EE_PROJECT=deteksi-hotspot` ke `backend/.env` lokal (tidak di-commit).
+`config.js`: `eeProject: process.env.EE_PROJECT || ''`, `satellitePython: path.resolve(<folder backend>, process.env.SATELLITE_PYTHON || '../ml/.venv/Scripts/python.exe')`. `server.js`: setelah listen, `startSatelliteSchedule({ project: config.eeProject, python: config.satellitePython, script: <repo>/ml/satellite/s2_indices.py, cwd: <repo> })`. Tambah `EE_PROJECT=<id project>` ke `backend/.env` lokal (tidak di-commit).
 
 - [ ] **Step 5: Jalankan tes**
 

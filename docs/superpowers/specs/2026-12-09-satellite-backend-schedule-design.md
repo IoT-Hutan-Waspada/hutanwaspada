@@ -50,7 +50,7 @@ melatih/menjalankan XGBoost nanti (bersama FWI). Solusi sementara.
 - Nonaktif (satu baris log, tanpa error) bila `EE_PROJECT` kosong.
 
 **Konfigurasi `backend/.env`:**
-- `EE_PROJECT=deteksi-hotspot`
+- `EE_PROJECT=<id project Google Cloud>`
 - `SATELLITE_PYTHON` (opsional; default `../ml/.venv/Scripts/python.exe` relatif ke folder backend).
 
 ## Diserahkan ke pembuat
