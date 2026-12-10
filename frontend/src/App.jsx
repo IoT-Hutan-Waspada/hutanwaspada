@@ -256,7 +256,11 @@ function EventList({events,state,onRetry}){
   <div className="min-w-0 flex-1 text-sm">{e.message}</div><span className="shrink-0 text-xs text-subtle">{fmtTime(e.time)}</span></li>)}</ul>}
 
 /* ===== Komponen kecil ===== */
-function Wordmark(){return <div className="flex items-center gap-2"><span className="grid h-6 w-6 shrink-0 place-items-center rounded border border-dashed border-line-strong" title="[LOGO] menunggu logo resmi"><span className="sr-only">[LOGO]</span></span><span className="font-bold">RIMBAWASPADA</span></div>}
+// logo resmi PENS di public/logo-pens.png; bila file belum ada, tampil penanda [LOGO]
+function Wordmark(){const [ok,setOk]=useState(true);
+ return <div className="flex items-center gap-2">{ok?<img src="/logo-pens.png" alt="PENS" width="28" height="28" className="h-7 w-7 shrink-0 object-contain" onError={()=>setOk(false)}/>
+  :<span className="grid h-7 w-7 shrink-0 place-items-center rounded border border-dashed border-line-strong text-[10px] text-subtle" title="Logo PENS belum ada: simpan di frontend/public/logo-pens.png">LOGO</span>}
+  <span className="font-bold">RIMBAWASPADA</span></div>}
 const SYS_ROWS=[['mqtt','MQTT','Terhubung','Terputus'],['gateway','Gateway','Terhubung','Terputus'],['fwi','Layanan FWI','Berjalan','Tidak menjawab']];
 const sysColor=v=>v==null?COLOR.unknown:v.ok?COLOR.ok:COLOR.danger;
 const sysText=(v,ok,bad)=>v==null?'Tidak diketahui':v.ok?ok:bad;
