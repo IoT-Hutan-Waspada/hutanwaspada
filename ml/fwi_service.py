@@ -33,6 +33,7 @@ class FWIInput(BaseModel):
     ndvi_mean: float | None = Field(None, ge=-1, le=1)
     ndmi_mean: float | None = Field(None, ge=-1, le=1)
     ndmi_dry_pct: float | None = Field(None, ge=0, le=100)
+    skip_xgb: bool = False  # telemetri rutin: hanya FWI, klasifikasi dihitung saat diminta
 
 S2_KEYS = ("ndvi_mean", "ndmi_mean", "ndmi_dry_pct")
 
@@ -125,9 +126,9 @@ def predict(payload: FWIInput):
             category, color = "Sangat Tinggi", "merah"
         # klasifikasi hotspot XGBoost; bila gagal, FWI tetap dikembalikan beserta alasannya
         xgb_result, xgb_error = None, classifier_error
-        if classifier is not None:
+        if classifier is not None and not payload.skip_xgb:
             try:
-                weather = payload.model_dump(exclude=set(S2_KEYS))
+                weather = payload.model_dump(exclude={*S2_KEYS, "skip_xgb"})
                 s2 = {**dict(zip(S2_KEYS, manual)), "date": "manual"} if manual[0] is not None else None
                 xgb_result = classifier.classify(weather, s2=s2)
             except Exception as exc:  # FWI tetap dikembalikan walau XGBoost gagal

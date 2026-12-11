@@ -35,3 +35,8 @@ backend/data/
 
 # Firmware secrets
 firmware/**/secrets.h
+
+# catatan kerja lokal
+docs/superpowers/
+anti-slop/
+1.md

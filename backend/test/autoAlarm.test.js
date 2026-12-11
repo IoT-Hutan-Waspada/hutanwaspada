@@ -4,30 +4,30 @@ import { autoCommand } from '../src/autoAlarm.js';
 
 const P = { riskSource: 'XGBoost', sensorValid: true, hotspot: 'TINGGI', fireState: 'NORMAL' };
 
-test('TINGGI dan SANGAT TINGGI menyalakan alarm', () => {
-  assert.equal(autoCommand(P, false), 'fire');
-  assert.equal(autoCommand({ ...P, hotspot: 'SANGAT TINGGI' }, false), 'fire');
-  assert.equal(autoCommand({ ...P, fireState: 'PEMULIHAN' }, true), 'fire');
+test('TINGGI dan SANGAT TINGGI menyalakan LED merah + sprinkler', () => {
+  assert.equal(autoCommand(P), 'fire');
+  assert.equal(autoCommand({ ...P, hotspot: 'SANGAT TINGGI' }), 'fire');
+  assert.equal(autoCommand({ ...P, fireState: 'PEMULIHAN' }), 'fire');
 });
 
-test('alarm sudah aktif: tidak kirim ulang', () => {
-  for (const s of ['INDIKASI', 'TERKONFIRMASI', 'PEMADAMAN']) assert.equal(autoCommand({ ...P, fireState: s }, true), null);
+test('sudah menyala: tidak kirim ulang', () => {
+  for (const s of ['INDIKASI', 'TERKONFIRMASI', 'PEMADAMAN']) assert.equal(autoCommand({ ...P, fireState: s }), null);
 });
 
-test('turun di bawah TINGGI: matikan hanya alarm otomatis', () => {
-  const low = { ...P, hotspot: 'SEDANG', fireState: 'PEMADAMAN' };
-  assert.equal(autoCommand(low, true), 'clear');
-  assert.equal(autoCommand(low, false), null);
-  assert.equal(autoCommand({ ...low, fireState: 'NORMAL' }, true), null);
+test('SEDANG atau RENDAH: kirim perintah mati bila LED/sprinkler masih menyala', () => {
+  for (const h of ['SEDANG', 'RENDAH']) {
+    for (const s of ['INDIKASI', 'TERKONFIRMASI', 'PEMADAMAN', 'PEMULIHAN']) assert.equal(autoCommand({ ...P, hotspot: h, fireState: s }), 'reset');
+    assert.equal(autoCommand({ ...P, hotspot: h, fireState: 'NORMAL' }), null);
+  }
 });
 
-test('setelah reset/clear manual: alarm otomatis ditahan selama risiko tetap tinggi', () => {
-  assert.equal(autoCommand(P, false, true), null);
-  assert.equal(autoCommand({ ...P, fireState: 'PEMULIHAN' }, false, true), null);
-  assert.equal(autoCommand({ ...P, hotspot: 'SEDANG', fireState: 'PEMADAMAN' }, true, true), 'clear');
+test('ditahan setelah padam manual, kecuali untuk mematikan', () => {
+  assert.equal(autoCommand(P, true), null);
+  assert.equal(autoCommand({ ...P, hotspot: 'SEDANG', fireState: 'PEMADAMAN' }, true), 'reset');
 });
 
-test('bukan dari XGBoost atau sensor gagal: tidak ada perintah', () => {
-  assert.equal(autoCommand({ ...P, riskSource: 'FWI' }, false), null);
-  assert.equal(autoCommand({ ...P, sensorValid: false }, false), null);
+test('belum dihitung, bukan XGBoost, atau sensor gagal: tidak ada perintah', () => {
+  assert.equal(autoCommand({ ...P, hotspot: null, riskSource: null, fireState: 'PEMADAMAN' }), null);
+  assert.equal(autoCommand({ ...P, riskSource: 'FWI' }), null);
+  assert.equal(autoCommand({ ...P, sensorValid: false }), null);
 });

@@ -77,6 +77,8 @@ function App(){
 
  useEffect(()=>{if(water===null)localStorage.removeItem('rw_water');else localStorage.setItem('rw_water',water);
   const zone=w=>w<=0?2:w<=WATER_LOW?1:0,prev=prevWater.current;prevWater.current=water;
+  // air habis: alat mematikan LED sprinkler walau masih terbakar; air ada lagi: normal
+  const empty=w=>w!=null&&w<=0;if(empty(prev)!==empty(water))NODE_IDS.forEach(id=>sendCmd(id,empty(water)?'water_empty':'water_ok'));
   if(prev!=null&&water!=null&&zone(prev)!==zone(water))postEvent(water<=0?'danger':water<=WATER_LOW?'warning':'info',water<=0?'Simulasi: air habis. Tadah hujan kosong, sprinkler tidak bisa menyemprot.':water<=WATER_LOW?`Simulasi: air hampir habis (${water}%).`:`Simulasi: air tersedia kembali (${water}%).`)},[water]);
 
  const fireNode=nodes.find(n=>ALARM_STATES.includes(n.fireState))||nodes.find(n=>n.fireState==='PEMULIHAN');
@@ -131,11 +133,10 @@ function Workspace({nodes,now,water,setWater,events,eventsState,cmdStatus,notifP
   try{if(live&&node?.temperature==null)throw new Error('Belum ada data DHT22 dari node. Matikan "Pakai DHT22 langsung" untuk mengisi manual.');
    if(satFilled>0&&satFilled<3)throw new Error('NDVI, NDMI dan piksel kering harus diisi semua, atau kosongkan semua untuk memakai citra terbaru.');
    const body=Object.fromEntries(Object.entries({...form,...dht}).filter(([,v])=>v!==''));
-   const r=await fetch(`${API_URL}/api/fwi/predict`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(numeric(body))});const d=await r.json();
+   const r=await fetch(`${API_URL}/api/fwi/predict`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...numeric(body),nodeId:target})});const d=await r.json();
    if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:d.error||'Perhitungan gagal');setResult({...d,at:new Date().toISOString(),live});
-   // kondisi nyata: hasil dikirim ke alat lewat jalur perintah yang sama (backend, MQTT, gateway, LoRa)
-   // hanya menyalakan; mematikan alarm nyata lewat tombol Reset node, bukan hasil skenario
-   if(HIGH.includes(d.xgb?.label))onCmd(target,'fire')}catch(err){setError(err.message)}finally{setLoading(false)}}
+   // perintah ke alat (fire / reset) dikirim backend sesuai hasil XGBoost ini
+  }catch(err){setError(err.message)}finally{setLoading(false)}}
  async function save(){setMsg('');try{const r=await fetch(`${API_URL}/api/fwi/config/${target}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(numeric(Object.fromEntries(PARAM_KEYS.map(k=>[k,form[k]]))))});const d=await r.json();if(!r.ok)throw new Error(d.error||'Gagal menyimpan');setMsg(`Tersimpan. FWI ${target} dihitung otomatis dari setiap telemetri DHT22.`)}catch(e){setMsg(`Gagal menyimpan. ${e.message}.`)}}
  function reset(){setForm({...DEFAULTS,...fromCfg(cfg)});setResult(null);setError('');onCmd(target,'reset')}
 
@@ -166,7 +167,7 @@ function Workspace({nodes,now,water,setWater,events,eventsState,cmdStatus,notifP
    <div className="flex flex-col gap-2">
     <button disabled={loading} className="btn btn-primary w-full">{loading?'Menghitung ...':'Hitung FWI dan klasifikasi'}</button>
     <div className="grid grid-cols-2 gap-2"><button type="button" disabled={!paramsOk} onClick={save} className="btn">Simpan parameter</button><button type="button" onClick={reset} className="btn btn-danger">Reset node</button></div>
-    <p className="text-xs text-muted">Kelas Tinggi atau lebih mengirim perintah fire ke {target} (LED kebakaran dan selenoid menyala, dengan konfirmasi).</p>
+    <p className="text-xs text-muted">Hasil XGBoost langsung dikirim ke {target}: Tinggi ke atas menyalakan LED merah dan sprinkler, Sedang atau Rendah mematikannya.</p>
     {error&&<p role="alert" className="rounded-md border-l-4 bg-surface-2 p-2 text-sm" style={{borderColor:COLOR.danger}}>{error}</p>}
     {msg&&<p className="text-sm" aria-live="polite">{msg}</p>}
    </div>
@@ -189,9 +190,9 @@ function Workspace({nodes,now,water,setWater,events,eventsState,cmdStatus,notifP
     <p className="px-4 pb-3 text-xs text-muted" aria-live="polite">{cmdStatus[target]?`Perintah ${cmdStatus[target].cmd}: ${cmdStatus[target].status}. `:''}{node?.arahan}</p>
    </section>
    <section className="panel overflow-hidden" aria-labelledby="h-peta">
-    <div className="border-b border-line px-4 py-3"><h2 id="h-peta" className="text-lg font-semibold">Heatmap hotspot</h2><p className="text-xs text-muted">Klasifikasi XGBoost di area uji. Peta dimuat ulang hanya saat kelas risiko berubah.</p></div>
+    <div className="border-b border-line px-4 py-3"><h2 id="h-peta" className="text-lg font-semibold">Heatmap hotspot</h2><p className="text-xs text-muted">Klasifikasi XGBoost di area uji. Sebelum dihitung, node tampil Rendah. Peta dimuat ulang saat kelas berubah.</p></div>
     {/* versi = kelas risiko saja: telemetri biasa tidak memuat ulang peta */}
-    <HeatmapFrame version={nodes.map(n=>n.hotspot).join()}/>
+    <HeatmapFrame version={nodes.map(n=>`${n.hotspot}:${!!(n.loraConnected&&n.sensorValid)}`).join()}/>
     <MapLegend/>
    </section>
   </div>
@@ -225,13 +226,15 @@ function Results({result,node,now,health,water}){
    </div>
    <div className="rounded-lg bg-surface-2 p-3">
     <div className="text-xs font-medium text-muted">Klasifikasi hotspot XGBoost</div>
+    {!sim&&node&&!node.hotspot&&<p className="mt-1 text-xs text-muted">Belum dihitung. Tekan Simpan parameter atau Hitung FWI dan klasifikasi.</p>}
+    {!sim&&node?.xgbAt&&<p className="mt-1 text-xs text-muted">Dihitung {fmtTime(node.xgbAt)}, tidak berubah sampai dihitung lagi.</p>}
     <div className="mt-1 text-2xl font-semibold"><RiskValue k={cls} size={20}/></div>
     <div className="text-xs text-muted">{conf!=null?`keyakinan ${Math.round(conf*100)}%`:'-'}{sim&&result.xgb?`, citra ${result.xgb.satellite_date==='manual'?'diisi manual':result.xgb.satellite_date}`:''}</div>
     {proba&&<div className="mt-2 space-y-1.5">{RISK.map(r=><div key={r.key} className="text-xs"><div className="flex justify-between"><span>{r.label}</span><span className="num">{Math.round((proba[r.key]||0)*100)}%</span></div><div className="mt-0.5 h-1.5 rounded bg-line"><div className="h-1.5 rounded" style={{width:`${(proba[r.key]||0)*100}%`,background:r.color}}/></div></div>)}</div>}
     {sim&&!result.xgb&&<p className="mt-1 text-xs" style={{color:COLOR.warn}}>{result.xgb_error||'XGBoost tidak tersedia'}</p>}
    </div>
   </div>
-  {sim&&result.xgb&&<p className="mt-3 text-xs text-muted">{HIGH.includes(cls)?(water!=null&&water<=0?'Alarm dikirim, tetapi air habis: sprinkler tidak bisa menyemprot. Kerahkan petugas.':'Perintah fire dikirim ke alat (Tinggi atau lebih).'):'Di bawah Tinggi: alat tidak dialarmkan.'}</p>}
+  {sim&&result.xgb&&<p className="mt-3 text-xs text-muted">{HIGH.includes(cls)?(water!=null&&water<=0?'Alarm dikirim, tetapi air habis: sprinkler tidak bisa menyemprot. Kerahkan petugas.':'Perintah nyala dikirim ke alat (Tinggi atau lebih).'):'Di bawah Tinggi: perintah mati dikirim bila LED atau sprinkler masih menyala.'}</p>}
  </section>}
 
 const FIRE_TITLE={INDIKASI:'Indikasi api di',TERKONFIRMASI:'Kebakaran terkonfirmasi di',PEMADAMAN:'Pemadaman berjalan di',PEMULIHAN:'Pemulihan pascakejadian di'};

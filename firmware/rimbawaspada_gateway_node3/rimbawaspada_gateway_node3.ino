@@ -23,7 +23,7 @@
  *   forest/gateway/NODE-03/status   online/offline (retained, LWT)
  *  SUBSCRIBE
  *   forest/nodes/+/cmd              payload: {"cmd":"fire"} atau teks "fire"
- *                                   cmd: fire | clear | reset
+ *                                   cmd: fire | clear | reset | water_empty | water_ok
  *
  *  Perintah juga bisa diketik di Serial Monitor: fire | clear | reset [id]
  *  Jika MQTT putus, pesan uplink disimpan sementara (antrean 20 pesan) dan
@@ -73,6 +73,8 @@
 #define CMD_SIM_FIRE   0x01
 #define CMD_CLEAR      0x02
 #define CMD_RESET      0x03
+#define CMD_WATER_EMPTY 0x04
+#define CMD_WATER_OK   0x05
 #define HDR_LEN        9
 #define SENSOR_INVALID 0x7FFF
 
@@ -354,7 +356,8 @@ struct {
 } cmdQ = {};
 
 const char *cmdName(uint8_t c) {
-  return c == CMD_SIM_FIRE ? "SIM_FIRE" : c == CMD_CLEAR ? "CLEAR" : c == CMD_RESET ? "RESET" : "?";
+  return c == CMD_SIM_FIRE ? "SIM_FIRE" : c == CMD_CLEAR ? "CLEAR" : c == CMD_RESET ? "RESET" :
+         c == CMD_WATER_EMPTY ? "AIR_HABIS" : c == CMD_WATER_OK ? "AIR_ADA" : "?";
 }
 
 uint8_t putHeader(uint8_t *b, uint8_t type, uint8_t dst, uint16_t seq) {
@@ -429,6 +432,8 @@ uint8_t parseCmdWord(String w) {
   if (w == "fire" || w == "sim_fire") return CMD_SIM_FIRE;
   if (w == "clear") return CMD_CLEAR;
   if (w == "reset") return CMD_RESET;
+  if (w == "water_empty") return CMD_WATER_EMPTY;
+  if (w == "water_ok") return CMD_WATER_OK;
   return 0;
 }
 

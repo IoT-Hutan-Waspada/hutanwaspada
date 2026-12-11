@@ -17,18 +17,23 @@ const io = new Server(httpServer, { cors: { origin: '*' } });
 const nodeIds = new Set(config.nodeIds);
 const physical = new Set(config.physicalNodes);
 const lastCmdAt = new Map();               // pembatas laju perintah
-const autoAlarm = new Set();               // node yang alarmnya dinyalakan otomatis oleh XGBoost
+// Klasifikasi XGBoost hanya dihitung saat diminta (Simpan parameter / Hitung FWI), bukan tiap telemetri.
+// shortcut: disimpan di memori, hilang saat backend restart; simpan ke file bila perlu bertahan
+const xgbState = new Map();                // nodeId -> hasil XGBoost terakhir
+const NO_XGB = { hotspot: null, riskLevel: null, riskSource: null, confidence: null, xgbProba: null, satellite: null, xgbAt: null };
+const xgbOf = (id) => xgbState.get(id) || NO_XGB;
 const autoMuted = new Set();               // node yang di-reset/dipadamkan operator: alarm otomatis ditahan
 
 app.post('/api/nodes/:id/cmd', (req, res) => {
   const { id } = req.params; const { cmd } = req.body || {};
   if (!physical.has(id)) return res.status(400).json({ error: 'node bukan perangkat fisik' });
-  if (!['fire', 'clear', 'reset'].includes(cmd)) return res.status(400).json({ error: 'cmd tidak valid' });
+  if (!['fire', 'clear', 'reset', 'water_empty', 'water_ok'].includes(cmd)) return res.status(400).json({ error: 'cmd tidak valid' });
   if (Date.now() - (lastCmdAt.get(id) || 0) < 2000) return res.status(429).json({ error: 'terlalu cepat' });
   try {
     sendCommand(id, cmd); lastCmdAt.set(id, Date.now());
     // reset/clear manual menang atas alarm otomatis; tanpa ini XGBoost langsung mengirim 'fire' lagi
-    if (cmd === 'fire') autoMuted.delete(id); else { autoMuted.add(id); autoAlarm.delete(id); }
+    if (cmd === 'fire') autoMuted.delete(id); else if (cmd === 'clear' || cmd === 'reset') autoMuted.add(id);
+    if (cmd === 'reset') { xgbState.delete(id); publishXgb(id); }   // reset juga mengosongkan klasifikasi
     io.emit('cmd-sent', { nodeId: id, cmd, timestamp: new Date().toISOString() });
     event('info', id, `Perintah ${cmd.toUpperCase()} dikirim dari web`);
     res.json({ ok: true });
@@ -74,7 +79,7 @@ app.get('/api/fwi/config/:id', (req, res) => {
   const cfg = fwiConfigs.get(req.params.id);
   res.json({ nodeId: req.params.id, configured: !!cfg, ...(cfg || {}) });
 });
-app.post('/api/fwi/config/:id', (req, res) => {
+app.post('/api/fwi/config/:id', async (req, res) => {
   if (!nodeIds.has(req.params.id)) return res.status(404).json({ error: 'node tidak dikenal' });
   const b = req.body || {};
   const month = Math.round(Number(b.month));
@@ -92,6 +97,12 @@ app.post('/api/fwi/config/:id', (req, res) => {
   io.emit('fwi-config', { nodeId: req.params.id, ...cfg });
   res.json({ ok: true, nodeId: req.params.id, ...cfg });
   event('info', req.params.id, `Parameter FWI disimpan (FFMC/DMC/DC kemarin ${cfg.ffmc_sebelumnya}/${cfg.dmc_sebelumnya}/${cfg.dc_sebelumnya})`);
+  // klasifikasi dihitung sekali dengan DHT22 terakhir node ini
+  const p = getLastPayloads().find(x => x.nodeId === req.params.id && x.loraConnected && x.sensorValid);
+  if (!p) return;
+  const { updatedAt, codesDate, ...params } = cfg;
+  try { const r = await callFwi('/predict', { temperature: p.temperature, humidity: p.humidity, ...params }); if (r.ok && r.data.xgb) setXgb(req.params.id, r.data.xgb); }
+  catch { /* layanan FWI mati: klasifikasi lama tetap */ }
 });
 
 app.get('/api/events', (req, res) => res.json(telemetryLog.events(Math.min(500, Math.max(1, Number(req.query.limit) || 100)))));
@@ -118,16 +129,22 @@ app.get('/api/fwi/health', async (_, res) => {
   catch { res.status(503).json({ status: 'unavailable', error: 'Layanan Python FWI tidak dapat dihubungi' }); }
 });
 app.post('/api/fwi/predict', async (req, res) => {
-  try { const r = await callFwi('/predict', req.body || {}); res.status(r.status).json(r.data); }
+  const { nodeId, ...body } = req.body || {};
+  try {
+    const r = await callFwi('/predict', body); res.status(r.status).json(r.data);
+    if (nodeIds.has(nodeId) && r.ok && r.data.xgb) setXgb(nodeId, r.data.xgb);   // tombol Hitung: jadi klasifikasi node
+  }
   catch { res.status(503).json({ error: 'Layanan Python FWI tidak dapat dihubungi. Pastikan service FWI berjalan.' }); }
 });
 
 // Peta heatmap folium dari klasifikasi terakhir tiap node (dirender layanan Python)
 app.get('/api/heatmap', async (_, res) => {
-  // node offline / DHT22 gagal tidak digambar: kelas lama bukan kondisi sekarang
-  const live = new Map(getLastPayloads().filter(p => p.loraConnected && p.sensorValid).map(p => [p.nodeId, p]));
-  const points = [...lastFwi].filter(([nodeId]) => live.has(nodeId))
-    .map(([nodeId, f]) => ({ nodeId, hotspot: f.hotspot, confidence: f.confidence, source: f.riskSource, fireState: live.get(nodeId).fireState }));
+  // node offline / DHT22 gagal tidak digambar; node online yang belum diklasifikasi tampil RENDAH (hijau) sebagai titik awal
+  const points = getLastPayloads().filter(p => p.loraConnected && p.sensorValid).map(p => {
+    const x = xgbOf(p.nodeId);
+    return x.hotspot ? { nodeId: p.nodeId, hotspot: x.hotspot, confidence: x.confidence, source: x.riskSource, fireState: p.fireState }
+      : { nodeId: p.nodeId, hotspot: 'RENDAH', source: 'belum dihitung', fireState: p.fireState };
+  });
   try {
     const r = await fetch(`${config.fwiServiceUrl}/heatmap`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ points }), signal: AbortSignal.timeout(10000) });
@@ -135,12 +152,28 @@ app.get('/api/heatmap', async (_, res) => {
   } catch { res.status(503).type('html').send('<p style="font-family:sans-serif">Layanan peta (Python) tidak dapat dihubungi.</p>'); }
 });
 
-const fwiRisk = (v) => v <= 1 ? 'RENDAH' : v <= 6 ? 'SEDANG' : v <= 13 ? 'TINGGI' : 'SANGAT TINGGI';
+function setXgb(id, x) {
+  autoMuted.delete(id);                    // hitungan baru diminta operator: tahanan alarm dilepas
+  xgbState.set(id, { hotspot: x.label, riskLevel: x.label, riskSource: 'XGBoost', confidence: x.confidence, xgbProba: x.proba,
+    satellite: { date: x.satellite_date, ndvi: x.ndvi, ndmi: x.ndmi, ndmiDryPct: x.ndmi_dry_pct }, xgbAt: new Date().toISOString() });
+  publishXgb(id);
+  const h = x.label;
+  if (changed(`hotspot:${id}`, h)) event(h === 'SANGAT TINGGI' ? 'danger' : h === 'TINGGI' ? 'warning' : 'info', id, `Klasifikasi XGBoost dihitung: ${h}`);
+}
+// kirim klasifikasi baru ke dasbor sekarang, tanpa menunggu telemetri berikutnya
+function publishXgb(id) {
+  const f = lastFwi.get(id); if (f) lastFwi.set(id, { ...f, ...xgbOf(id) });
+  const last = getLastPayloads().find(p => p.nodeId === id);
+  if (!last) return;
+  const merged = { ...last, ...(f || {}), ...xgbOf(id) };
+  io.emit('telemetry', merged);
+  if (last.loraConnected) autoAlarmFor(merged);   // LED/sprinkler langsung mengikuti hasil baru
+}
 
 async function withFwi(p) {
-  if (!p.sensorValid || !Number.isFinite(p.temperature) || !Number.isFinite(p.humidity)) return p;
+  if (!p.sensorValid || !Number.isFinite(p.temperature) || !Number.isFinite(p.humidity)) return { ...p, ...xgbOf(p.nodeId) };
   const cfg = fwiConfigs.get(p.nodeId);
-  if (!cfg) return { ...p, fwiError: 'Parameter cuaca FWI node ini belum diisi' };
+  if (!cfg) return { ...p, ...xgbOf(p.nodeId), fwiError: 'Parameter cuaca FWI node ini belum diisi' };
   const next = rollover(cfg, telemetryLog.lastCodes(p.nodeId), wibDate());
   if (next) {
     fwiConfigs.set(p.nodeId, next);
@@ -151,21 +184,16 @@ async function withFwi(p) {
   }
   const { updatedAt, codesDate, ...params } = cfg;
   try {
-    const r = await callFwi('/predict', { temperature: p.temperature, humidity: p.humidity, ...params });
-    if (!r.ok || !r.data.ok) { lastFwi.delete(p.nodeId); return { ...p, fwiError: r.data.detail || r.data.error || 'FWI gagal dihitung' }; }
-    // hotspot dari XGBoost (FWI + satelit); bila XGBoost tak tersedia, jatuh ke kategori FWI
-    const x = r.data.xgb;
-    const level = x ? x.label : fwiRisk(r.data.fwi);
+    // tiap telemetri hanya FWI; klasifikasi memakai hasil XGBoost terakhir yang diminta
+    const r = await callFwi('/predict', { temperature: p.temperature, humidity: p.humidity, ...params, skip_xgb: true });
+    if (!r.ok || !r.data.ok) { lastFwi.delete(p.nodeId); return { ...p, ...xgbOf(p.nodeId), fwiError: r.data.detail || r.data.error || 'FWI gagal dihitung' }; }
     const fwi = {
       fwi: r.data.fwi, fwiCategory: r.data.category, fwiComponents: r.data.components,
-      fwiSource: r.data.source, fwiUpdatedAt: new Date().toISOString(),
-      hotspot: level, riskLevel: level, riskSource: x ? 'XGBoost' : 'FWI', fwiError: null,
-      confidence: x ? x.confidence : null, xgbProba: x ? x.proba : null, xgbError: r.data.xgb_error || null,
-      satellite: x ? { date: x.satellite_date, ndvi: x.ndvi, ndmi: x.ndmi, ndmiDryPct: x.ndmi_dry_pct } : null
+      fwiSource: r.data.source, fwiUpdatedAt: new Date().toISOString(), fwiError: null, ...xgbOf(p.nodeId)
     };
     lastFwi.set(p.nodeId, fwi);
     return { ...p, ...fwi };
-  } catch { lastFwi.delete(p.nodeId); return { ...p, fwiError: 'Layanan FWI tidak tersedia' }; }
+  } catch { lastFwi.delete(p.nodeId); return { ...p, ...xgbOf(p.nodeId), fwiError: 'Layanan FWI tidak tersedia' }; }
 }
 
 app.get('/health', (_, res) => res.json({ status: 'ok', service: 'rimbawaspada-api', mqtt: global.mqttConnected === true }));
@@ -179,23 +207,21 @@ io.on('connection', (s) => {
   s.emit('system-status', { mqttConnected: global.mqttConnected === true });
   s.emit('fwi-config-all', Object.fromEntries(fwiConfigs));
   // Kirim kondisi terakhir agar dashboard yang baru dibuka tidak kosong
-  getLastPayloads().forEach(p => s.emit('telemetry', { ...p, ...(lastFwi.get(p.nodeId) || {}) }));
+  getLastPayloads().forEach(p => s.emit('telemetry', { ...p, ...(lastFwi.get(p.nodeId) || {}), ...xgbOf(p.nodeId) }));
   const g = getLastGateway(); if (g) s.emit('gateway-status', g);
 });
 
 // Berbasis state: perintah yang hilang dikirim ulang di telemetri berikutnya (±14 s)
 function autoAlarmFor(p) {
   const id = p.nodeId;
-  if (p.fireState === 'NORMAL') autoAlarm.delete(id);
   if (p.hotspot && !HIGH.has(p.hotspot)) autoMuted.delete(id);   // risiko turun: alarm otomatis aktif lagi
-  const cmd = physical.has(id) ? autoCommand(p, autoAlarm.has(id), autoMuted.has(id)) : null;
+  const cmd = physical.has(id) ? autoCommand(p, autoMuted.has(id)) : null;
   if (!cmd || Date.now() - (lastCmdAt.get(id) || 0) < 2000) return;
   try {
     sendCommand(id, cmd); lastCmdAt.set(id, Date.now());
-    if (cmd === 'fire') autoAlarm.add(id);
     console.log(`[Auto] ${id}: XGBoost ${p.hotspot} -> ${cmd}`);
     io.emit('cmd-sent', { nodeId: id, cmd, auto: true, hotspot: p.hotspot, timestamp: new Date().toISOString() });
-    event(cmd === 'fire' ? 'danger' : 'info', id, cmd === 'fire' ? `XGBoost ${p.hotspot}: LED kebakaran + selenoid dinyalakan otomatis` : `XGBoost turun ke ${p.hotspot}: alarm otomatis dimatikan`);
+    event(cmd === 'fire' ? 'danger' : 'info', id, cmd === 'fire' ? `XGBoost ${p.hotspot}: LED kebakaran + selenoid dinyalakan otomatis` : `XGBoost ${p.hotspot}: LED kebakaran dan sprinkler dimatikan`);
   } catch (e) { console.error('[Auto] gagal kirim perintah:', e.message); }
 }
 
@@ -203,7 +229,7 @@ startMqtt({
   onTelemetry: async (p) => {
     // event OFFLINE buatan backend tidak dicatat, hanya telemetri asli
     if (changed(`online:${p.nodeId}`, !!p.loraConnected)) event(p.loraConnected ? 'info' : 'warning', p.nodeId, p.loraConnected ? 'Node kembali ONLINE' : 'Node OFFLINE, tidak ada telemetri');
-    if (!p.loraConnected) return io.emit('telemetry', { ...p, ...(lastFwi.get(p.nodeId) || {}) });
+    if (!p.loraConnected) return io.emit('telemetry', { ...p, ...(lastFwi.get(p.nodeId) || {}), ...xgbOf(p.nodeId) });
     if (changed(`sensor:${p.nodeId}`, !!p.sensorValid)) event(p.sensorValid ? 'info' : 'warning', p.nodeId, p.sensorValid ? 'Sensor DHT22 kembali terbaca' : 'Sensor DHT22 gagal dibaca');
     const enriched = await withFwi(p);
     if (enriched.hotspot && changed(`hotspot:${p.nodeId}`, enriched.hotspot))

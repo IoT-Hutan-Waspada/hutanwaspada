@@ -23,13 +23,14 @@
  *   0x02 ALERT  node->gw  sama dgn TELEM, dikirim saat state berubah, WAJIB ACK
  *   0x03 ACK    dua arah  +[9..10]seq yang di-ACK                          (11 B)
  *   0x10 CMD    gw->node  +[9]kode perintah                                (10 B)
- *  Perintah: 0x01 SIM_FIRE, 0x02 CLEAR, 0x03 RESET
+ *  Perintah: 0x01 SIM_FIRE, 0x02 CLEAR, 0x03 RESET, 0x04 WATER_EMPTY, 0x05 WATER_OK
  *  State   : 0 NORMAL, 1 INDIKASI, 2 TERKONFIRMASI, 3 PEMADAMAN, 4 PEMULIHAN
  *  led     : bit0 = LED kebakaran, bit1 = LED sprinkler
  *
  *  Alur (konfirmasi OTOMATIS, sesuai dokumen RIMBAWASPADA bagian 7):
- *   SIM_FIRE -> INDIKASI (PB10 kedip) --10 s--> TERKONFIRMASI (PB10 nyala)
- *   --3 s cek kesiapan--> PEMADAMAN (PB11 nyala)
+ *   SIM_FIRE (XGBoost TINGGI ke atas) -> PEMADAMAN langsung (PB10 + PB11 nyala)
+ *   (state INDIKASI/TERKONFIRMASI masih ada di kode, tetapi tidak lagi dimasuki lewat perintah)
+ *   WATER_EMPTY -> PB11 dipaksa mati walau terbakar (air habis); WATER_OK -> normal lagi
  *   CLEAR saat INDIKASI           -> NORMAL (alarm palsu dibatalkan)
  *   CLEAR saat KONFIRMASI/PADAM   -> PEMULIHAN (PB10 mati, PB11 tetap 30 s)
  *                                    -> NORMAL
@@ -338,12 +339,15 @@ const char *const ST_NAME[] = { "NORMAL", "INDIKASI", "KONFIRMASI", "PEMADAMAN",
 #define CMD_SIM_FIRE   0x01
 #define CMD_CLEAR      0x02
 #define CMD_RESET      0x03
+#define CMD_WATER_EMPTY 0x04
+#define CMD_WATER_OK   0x05
 #define HDR_LEN        9
 #define SENSOR_INVALID 0x7FFF   // suhu x10 bila DHT22 tidak valid
 
 uint8_t  fireState  = ST_NORMAL;
 uint32_t stateSince = 0;
 bool     ledPump    = false;
+bool     waterEmpty = false;   // shortcut: hilang saat node reboot, web mengirim ulang saat level air berubah
 uint16_t txSeq = 0, relayCount = 0;
 
 struct AlertQueue {
@@ -567,7 +571,7 @@ void applyLeds() {
   bool fire;
   if (fireState == ST_INDIKASI) fire = (millis() / 250) & 1;       // kedip 2 Hz
   else fire = (fireState == ST_TERKONFIRMASI || fireState == ST_PEMADAMAN);
-  ledPump = (fireState == ST_PEMADAMAN || fireState == ST_PEMULIHAN);
+  ledPump = (fireState == ST_PEMADAMAN || fireState == ST_PEMULIHAN) && !waterEmpty;
   digitalWrite(LED_KEBAKARAN, fire ? HIGH : LOW);
   digitalWrite(LED_PEMADAM,  ledPump ? HIGH : LOW);
 }
@@ -595,8 +599,7 @@ void updateStateMachine() {
 void handleCommand(uint8_t cmd) {
   switch (cmd) {
     case CMD_SIM_FIRE:
-      if (fireState == ST_NORMAL) setState(ST_INDIKASI);
-      else if (fireState == ST_PEMULIHAN) setState(ST_PEMADAMAN);   // api muncul lagi
+      setState(ST_PEMADAMAN);              // LED merah + sprinkler langsung nyala
       break;
     case CMD_CLEAR:
       if (fireState == ST_INDIKASI) setState(ST_NORMAL);            // alarm palsu
@@ -605,6 +608,12 @@ void handleCommand(uint8_t cmd) {
       break;
     case CMD_RESET:
       setState(ST_NORMAL);
+      break;
+    case CMD_WATER_EMPTY:
+    case CMD_WATER_OK:
+      waterEmpty = (cmd == CMD_WATER_EMPTY);
+      applyLeds();
+      sendAlert();                         // laporkan status LED sprinkler baru ke gateway
       break;
   }
 }
@@ -632,7 +641,8 @@ void handleIncoming(int size) {
       sendAck(src, seq);                 // ACK dulu supaya gateway tidak kirim ulang
       p = sCat(l1, "CMD<< ");
       sCat(p, cmd == CMD_SIM_FIRE ? "SIM_FIRE" : cmd == CMD_CLEAR ? "CLEAR" :
-              cmd == CMD_RESET ? "RESET" : "TIDAK DIKENAL");
+              cmd == CMD_RESET ? "RESET" : cmd == CMD_WATER_EMPTY ? "AIR HABIS" :
+              cmd == CMD_WATER_OK ? "AIR ADA" : "TIDAK DIKENAL");
       p = sCat(l2, "RSSI"); p = sI(p, rssi); sCat(p, " ACK terkirim");
       drawStatus(l1, l2);
       handleCommand(cmd);
